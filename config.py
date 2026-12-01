@@ -97,12 +97,29 @@ def custom_sort_key(s):
     return parts
 
 
+def _iter_weight_roots(default_roots, prefix):
+    seen = set()
+    roots = []
+    for path in default_roots:
+        if path not in seen:
+            seen.add(path)
+            roots.append(path)
+    try:
+        for entry in sorted(os.listdir(".")):
+            if entry.startswith(prefix) and os.path.isdir(entry) and entry not in seen:
+                seen.add(entry)
+                roots.append(entry)
+    except OSError:
+        pass
+    return roots
+
+
 def get_weights_names():
     SoVITS_names = []
     for key in name2sovits_path:
         if os.path.exists(name2sovits_path[key]):
             SoVITS_names.append(key)
-    for path in SoVITS_weight_root:
+    for path in _iter_weight_roots(SoVITS_weight_root, "SoVITS_weights"):
         if not os.path.exists(path):
             continue
         for name in os.listdir(path):
@@ -114,7 +131,7 @@ def get_weights_names():
     for key in name2gpt_path:
         if os.path.exists(name2gpt_path[key]):
             GPT_names.append(key)
-    for path in GPT_weight_root:
+    for path in _iter_weight_roots(GPT_weight_root, "GPT_weights"):
         if not os.path.exists(path):
             continue
         for name in os.listdir(path):

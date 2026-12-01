@@ -31,6 +31,30 @@ _DLL_READY = False
 _ACTIVE = False
 _FLASH_IMPORT_READY = False
 _FLASH_IMPORT_LOCK = RLock()
+_TORCH_LOAD_PATCHED = False
+
+
+def _patch_torch_load() -> None:
+    global _TORCH_LOAD_PATCHED
+    if _TORCH_LOAD_PATCHED:
+        return
+    try:
+        import pathlib
+        import torch
+
+        if hasattr(torch, "serialization") and hasattr(torch.serialization, "add_safe_globals"):
+            torch.serialization.add_safe_globals([pathlib.PosixPath, pathlib.WindowsPath])
+        orig_load = getattr(torch, "load", None)
+        if callable(orig_load):
+            def _patched_load(*args, **kwargs):
+                if kwargs.get("weights_only") is None:
+                    kwargs["weights_only"] = False
+                return orig_load(*args, **kwargs)
+
+            torch.load = _patched_load
+        _TORCH_LOAD_PATCHED = True
+    except Exception:
+        pass
 
 
 def _prepare_dlls() -> None:
@@ -109,5 +133,6 @@ def activate(*, change_cwd: bool = False) -> None:
         except ImportError:
             pass
         _prepare_dlls()
+        _patch_torch_load()
         _ACTIVE = True
     prepare_transformers_flash_attention()
