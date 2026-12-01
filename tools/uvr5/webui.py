@@ -2,6 +2,9 @@ import logging
 import os
 import traceback
 
+if os.environ.get("MPLBACKEND", "").startswith("module://"):
+    os.environ["MPLBACKEND"] = "Agg"
+
 import gradio as gr
 
 from tools.i18n.i18n import I18nAuto

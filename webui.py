@@ -1,6 +1,9 @@
 import os
 import sys
 
+if os.environ.get("MPLBACKEND", "").startswith("module://"):
+    os.environ["MPLBACKEND"] = "Agg"
+
 os.environ["version"] = version = "v2Pro"
 now_dir = os.getcwd()
 sys.path.insert(0, now_dir)
