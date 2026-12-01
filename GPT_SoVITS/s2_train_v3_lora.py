@@ -9,9 +9,24 @@ hps = utils.get_hparams(stage=2)
 os.environ["version"] = hps.model.version
 os.environ["CUDA_VISIBLE_DEVICES"] = hps.train.gpu_numbers.replace("-", ",")
 import logging
+import pathlib
 
 import torch
 import torch.distributed as dist
+
+if os.environ.get("MPLBACKEND", "").startswith("module://"):
+    os.environ["MPLBACKEND"] = "Agg"
+if hasattr(torch.serialization, "add_safe_globals"):
+    torch.serialization.add_safe_globals([pathlib.PosixPath, pathlib.WindowsPath])
+_orig_torch_load = torch.load
+
+
+def _patched_torch_load(*args, **kwargs):
+    kwargs["weights_only"] = False
+    return _orig_torch_load(*args, **kwargs)
+
+
+torch.load = _patched_torch_load
 import torch.multiprocessing as mp
 from torch.cuda.amp import GradScaler, autocast
 from torch.nn.parallel import DistributedDataParallel as DDP

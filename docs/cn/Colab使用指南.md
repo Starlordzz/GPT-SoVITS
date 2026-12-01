@@ -56,6 +56,10 @@
 
 - 停止 Cell 4，运行 **Cell 6A** 一键打包 `GPT_weights*` 与 `SoVITS_weights*` 并弹出浏览器下载；若权重体积较大导致浏览器原生下载中断，运行 **Cell 6B** 通过带一次性密码的下载面板稳定下载回本地电脑。
 
+### 步骤 7（进阶）：自动化网格参数微调与一键清理（Cell 7 / Cell 8）
+- **Cell 7（自动化网格微调 + 自动打包）**：先在 WebUI 完成数据预处理并至少启动过一次 SoVITS 与 GPT 训练（生成 `TEMP/tmp_s2.json` 和 `TEMP/tmp_s1.yaml`）后停止 WebUI，修改 Cell 7 中的 `param_grid` 即可自动遍历多组 `batch_size` / `epochs`；每轮前仅清理 `logs_s1*` / `logs_s2*` 断点目录（完整保留预处理特征），跑完自动打包全部权重下载。
+- **Cell 8（一键清理换新音源）**：更换原始音频重新训练前运行，清空 `/content/private_audio`、`output`、`logs`、`TEMP`、`weight_exports` 及所有历史权重，保留 Conda 环境与预训练底模，免重装即可开始新音源训练。
+
 ---
 
 ## 3. 常见问题

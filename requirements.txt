@@ -19,6 +19,7 @@ torchaudio
 modelscope
 sentencepiece
 transformers>=4.51,<5
+huggingface-hub>=0.25.0,<2.0
 peft<0.18.0
 chardet
 PyYAML
