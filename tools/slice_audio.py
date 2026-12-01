@@ -15,7 +15,11 @@ def slice(inp, opt_root, threshold, min_length, min_interval, hop_size, max_sil_
     if os.path.isfile(inp):
         input = [inp]
     elif os.path.isdir(inp):
-        input = [os.path.join(inp, name) for name in sorted(list(os.listdir(inp)))]
+        input = [
+            os.path.join(inp, name)
+            for name in sorted(list(os.listdir(inp)))
+            if not name.startswith(".") and os.path.isfile(os.path.join(inp, name))
+        ]
     else:
         return "输入路径存在但既不是文件也不是文件夹"
     slicer = Slicer(

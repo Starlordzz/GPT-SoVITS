@@ -105,8 +105,11 @@ def execute_asr(input_folder, output_folder, model_path, language, precision):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = WhisperModel(model_path, device=device, compute_type=precision)
 
-    input_file_names = os.listdir(input_folder)
-    input_file_names.sort()
+    input_file_names = [
+        name
+        for name in sorted(os.listdir(input_folder))
+        if not name.startswith(".") and os.path.isfile(os.path.join(input_folder, name))
+    ]
 
     output = []
     output_file_name = os.path.basename(input_folder)

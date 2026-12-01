@@ -14,7 +14,9 @@ sys.modules.setdefault("distutils.util", _distutils_util)
 sys.modules.setdefault("distutils.version", _distutils_version)
 
 from funasr import AutoModel
+from huggingface_hub import snapshot_download as snapshot_download_hf
 from modelscope import snapshot_download
+import requests
 from tqdm import tqdm
 
 funasr_models = {}  # 存储模型避免重复加载
@@ -24,6 +26,13 @@ VAD_MODEL_ID = "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch"
 PUNC_MODEL_ID = "iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch"
 PARAFORMER_MODEL_ID = "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
 UNIASR_MODEL_ID = "iic/speech_UniASR_asr_2pass-cantonese-CHS-16k-common-vocab1468-tensorflow1-online"
+HF_MODEL_MAP = {
+    FUN_ASR_NANO_MODEL_ID: "FunAudioLLM/Fun-ASR-Nano-2512",
+    VAD_MODEL_ID: "funasr/fsmn-vad",
+    PUNC_MODEL_ID: "funasr/ct-punc",
+    PARAFORMER_MODEL_ID: "funasr/paraformer-zh",
+}
+_HF_REACHABLE = None
 FUN_ASR_NANO_MODEL_PATH = f"{ASR_MODEL_ROOT}/Fun-ASR-Nano-2512"
 VAD_MODEL_PATH = f"{ASR_MODEL_ROOT}/speech_fsmn_vad_zh-cn-16k-common-pytorch"
 PUNC_MODEL_PATH = f"{ASR_MODEL_ROOT}/punc_ct-transformer_zh-cn-common-vocab272727-pytorch"
@@ -31,14 +40,43 @@ PARAFORMER_MODEL_PATH = f"{ASR_MODEL_ROOT}/speech_paraformer-large_asr_nat-zh-cn
 UNIASR_MODEL_PATH = f"{ASR_MODEL_ROOT}/speech_UniASR_asr_2pass-cantonese-CHS-16k-common-vocab1468-tensorflow1-online"
 
 
+def _can_use_hf():
+    global _HF_REACHABLE
+    if _HF_REACHABLE is not None:
+        return _HF_REACHABLE
+    pref = os.environ.get("ASR_DOWNLOAD_SOURCE", "").upper()
+    if pref == "MS":
+        _HF_REACHABLE = False
+        return False
+    if pref == "HF":
+        _HF_REACHABLE = True
+        return True
+    try:
+        resp = requests.get("https://huggingface.co/api/models/funasr/fsmn-vad", timeout=3)
+        _HF_REACHABLE = resp.status_code == 200
+    except Exception:
+        _HF_REACHABLE = False
+    return _HF_REACHABLE
+
+
 def ensure_model_dir(model_id, model_path, revision=None):
     if os.path.isfile(os.path.join(model_path, "model.pt")):
         return model_path
 
+    hf_repo = HF_MODEL_MAP.get(model_id)
+    if hf_repo and _can_use_hf():
+        try:
+            print(f"Downloading FunASR model from HuggingFace (fast): {hf_repo} -> {model_path}", flush=True)
+            snapshot_download_hf(repo_id=hf_repo, local_dir=model_path)
+            if os.path.isfile(os.path.join(model_path, "model.pt")):
+                return model_path
+        except Exception as exc:
+            print(f"HuggingFace download failed ({exc}), fallback to ModelScope...", flush=True)
+
     download_kwargs = {"local_dir": model_path}
     if revision is not None:
         download_kwargs["revision"] = revision
-    print(f"Downloading FunASR model: {model_id} -> {model_path}")
+    print(f"Downloading FunASR model from ModelScope: {model_id} -> {model_path}", flush=True)
     snapshot_download(model_id, **download_kwargs)
     return model_path
 
@@ -136,8 +174,11 @@ def create_model(language="zh", **kwargs):
 
 
 def execute_asr(input_folder, output_folder, model_size, language, backend="fun-asr-nano"):
-    input_file_names = os.listdir(input_folder)
-    input_file_names.sort()
+    input_file_names = [
+        name
+        for name in sorted(os.listdir(input_folder))
+        if not name.startswith(".") and os.path.isfile(os.path.join(input_folder, name))
+    ]
 
     output = []
     output_file_name = os.path.basename(input_folder)

@@ -15,7 +15,9 @@ def execute_denoise(input_folder, output_folder):
     os.makedirs(output_folder, exist_ok=True)
     # print(input_folder)
     # print(list(os.listdir(input_folder).sort()))
-    for name in tqdm(os.listdir(input_folder)):
+    for name in tqdm(
+        [n for n in sorted(os.listdir(input_folder)) if not n.startswith(".") and os.path.isfile(os.path.join(input_folder, n))]
+    ):
         try:
             ans("%s/%s" % (input_folder, name), output_path="%s/%s" % (output_folder, name))
         except:
