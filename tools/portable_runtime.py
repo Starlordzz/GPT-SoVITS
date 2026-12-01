@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from importlib import import_module
 from importlib.machinery import ModuleSpec
@@ -14,8 +15,17 @@ from types import ModuleType
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_DIR = PROJECT_ROOT / "runtime"
 SITE_PACKAGES = RUNTIME_DIR / "Lib" / "site-packages"
-FFMPEG_EXE = RUNTIME_DIR / "ffmpeg.exe"
-FFPROBE_EXE = RUNTIME_DIR / "ffprobe.exe"
+
+
+def _resolve_media_binary(name: str) -> Path | str:
+    bundled = RUNTIME_DIR / (f"{name}.exe" if os.name == "nt" else name)
+    if bundled.is_file():
+        return bundled
+    return shutil.which(name) or name
+
+
+FFMPEG_EXE = _resolve_media_binary("ffmpeg")
+FFPROBE_EXE = _resolve_media_binary("ffprobe")
 _DLL_HANDLES = []
 _DLL_READY = False
 _ACTIVE = False
@@ -84,9 +94,15 @@ def activate(*, change_cwd: bool = False) -> None:
     if not _ACTIVE:
         sys.path.insert(0, str(PROJECT_ROOT))
         sys.path.insert(0, str(PROJECT_ROOT / "GPT_SoVITS"))
-        os.environ["PATH"] = str(RUNTIME_DIR) + os.pathsep + os.environ.get("PATH", "")
+        if RUNTIME_DIR.is_dir():
+            os.environ["PATH"] = str(RUNTIME_DIR) + os.pathsep + os.environ.get("PATH", "")
         os.environ.setdefault("G2PW", "0")
-        os.environ["NLTK_DATA"] = str(RUNTIME_DIR / "nltk_data")
+        bundled_nltk_data = RUNTIME_DIR / "nltk_data"
+        prefix_nltk_data = Path(sys.prefix) / "nltk_data"
+        if bundled_nltk_data.is_dir():
+            os.environ["NLTK_DATA"] = str(bundled_nltk_data)
+        elif prefix_nltk_data.is_dir():
+            os.environ.setdefault("NLTK_DATA", str(prefix_nltk_data))
         try:
             import _distutils_hack
             _distutils_hack.add_shim()

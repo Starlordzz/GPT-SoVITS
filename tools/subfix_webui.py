@@ -1,7 +1,8 @@
+import os
 import sys
 from tools.i18n.i18n import I18nAuto, scan_language_list
 
-language = sys.argv[-1] if sys.argv[-1] in scan_language_list() else "Auto"
+language = sys.argv[-1] if sys.argv[-1] in scan_language_list() else os.environ.get("language", "zh_CN")
 i18n = I18nAuto(language=language)
 import argparse
 import copy
@@ -416,10 +417,15 @@ if __name__ == "__main__":
             outputs=[*g_text_list, *g_audio_list, *g_checkbox_list],
         )
 
+    _is_share = str(args.is_share).lower() == "true"
+    _allowed_paths = [p for p in os.environ.get("GRADIO_ALLOWED_PATHS", "").split(os.pathsep) if p]
+    if not _allowed_paths and os.path.isdir("/content"):
+        _allowed_paths = ["/content"]
     demo.launch(
         server_name="0.0.0.0",
-        inbrowser=True,
+        inbrowser=not _is_share and not os.environ.get("COLAB_RELEASE_TAG"),
         # quiet=True,
-        share=eval(args.is_share),
+        share=_is_share,
         server_port=int(args.webui_port_subfix),
+        allowed_paths=_allowed_paths or None,
     )

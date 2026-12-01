@@ -63,7 +63,9 @@ from subprocess import Popen
 from tools.assets import css, js, top_html
 from tools.i18n.i18n import I18nAuto, scan_language_list
 
-language = sys.argv[-1] if sys.argv[-1] in scan_language_list() else "Auto"
+language = sys.argv[-1] if sys.argv[-1] in scan_language_list() else os.environ.get("language", "zh_CN")
+if language in ["Auto", ""]:
+    language = "zh_CN"
 os.environ["language"] = language
 i18n = I18nAuto(language=language)
 from multiprocessing import cpu_count
@@ -1976,10 +1978,14 @@ with gr.Blocks(title="GPT-SoVITS WebUI", analytics_enabled=False, js=js, css=css
         with gr.TabItem(i18n("2-GPT-SoVITS-变声")):
             gr.Markdown(value=i18n("施工中，请静候佳音"))
 
+    _allowed_paths = [p for p in os.environ.get("GRADIO_ALLOWED_PATHS", "").split(os.pathsep) if p]
+    if not _allowed_paths and os.path.isdir("/content"):
+        _allowed_paths = ["/content"]
     app.queue().launch(  # concurrency_count=511, max_size=1022
         server_name="0.0.0.0",
-        inbrowser=True,
+        inbrowser=not is_share and not os.environ.get("COLAB_RELEASE_TAG"),
         share=is_share,
         server_port=webui_port_main,
+        allowed_paths=_allowed_paths or None,
         # quiet=True,
     )

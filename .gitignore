@@ -193,3 +193,21 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Private audio files & local datasets (never upload to GitHub)
+*.wav
+*.WAV
+*.mp3
+*.MP3
+*.flac
+*.FLAC
+*.m4a
+*.M4A
+*.ogg
+*.OGG
+*.aac
+*.AAC
+*.opus
+*.wma
+private_audio/
+datasets/

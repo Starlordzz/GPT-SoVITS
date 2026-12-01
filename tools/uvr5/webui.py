@@ -7,7 +7,7 @@ import gradio as gr
 from tools.i18n.i18n import I18nAuto
 from tools.my_utils import clean_path
 
-i18n = I18nAuto()
+i18n = I18nAuto(language=os.environ.get("language", "zh_CN"))
 
 logger = logging.getLogger(__name__)
 import sys
@@ -27,7 +27,7 @@ for name in os.listdir(weight_uvr5_root):
 device = sys.argv[1]
 is_half = eval(sys.argv[2])
 webui_port_uvr5 = int(sys.argv[3])
-is_share = eval(sys.argv[4])
+is_share = str(sys.argv[4]).lower() == "true"
 
 
 def html_left(text, label="p"):
@@ -93,7 +93,7 @@ def uvr(model_name, inp_root, save_root_vocal, paths, save_root_ins, agg, format
                 traceback.print_exc()
             if need_reformat == 1:
                 tmp_path = "%s/%s.reformatted.wav" % (
-                    os.path.join(os.environ["TEMP"]),
+                    os.path.join(os.environ.get("TEMP", "/tmp")),
                     os.path.basename(inp_path),
                 )
                 os.system(f'ffmpeg -i "{inp_path}" -vn -acodec pcm_s16le -ac 2 -ar 44100 "{tmp_path}" -y')
@@ -215,10 +215,14 @@ with gr.Blocks(title="UVR5 WebUI", analytics_enabled=False) as app:
                     [vc_output4],
                     api_name="uvr_convert",
                 )
+_allowed_paths = [p for p in os.environ.get("GRADIO_ALLOWED_PATHS", "").split(os.pathsep) if p]
+if not _allowed_paths and os.path.isdir("/content"):
+    _allowed_paths = ["/content"]
 app.queue().launch(  # concurrency_count=511, max_size=1022
     server_name="0.0.0.0",
-    inbrowser=True,
+    inbrowser=not is_share and not os.environ.get("COLAB_RELEASE_TAG"),
     share=is_share,
     server_port=webui_port_uvr5,
+    allowed_paths=_allowed_paths or None,
     # quiet=True,
 )

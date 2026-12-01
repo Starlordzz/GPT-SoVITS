@@ -49,8 +49,8 @@ run_pip_quiet() {
 
 run_wget_quiet() {
     if wget --tries=25 --wait=5 --read-timeout=40 -q --show-progress "$@" 2>&1; then
-        if [ "$WORKFLOW" = "false" ]; then
-            tput cuu1 && tput el
+        if [ "$WORKFLOW" = "false" ] && [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != "dumb" ]; then
+            (tput cuu1 && tput el) 2>/dev/null || true
         fi
     else
         echo -e "${ERROR} Wget failed"
@@ -282,7 +282,7 @@ fi
 
 if [ "$DOWNLOAD_UVR5" = "true" ]; then
     if find -L "tools/uvr5/uvr5_weights" -mindepth 1 ! -name '.gitignore' | grep -q .; then
-        echo -e"${INFO}UVR5 Models Exists"
+        echo -e "${INFO}UVR5 Models Exists"
         echo -e "${INFO}Skip Downloading UVR5 Models"
     else
         echo -e "${INFO}Downloading UVR5 Models..."
@@ -298,7 +298,7 @@ fi
 if [ "$USE_CUDA" = true ] && [ "$WORKFLOW" = false ]; then
     echo -e "${INFO}Checking For Nvidia Driver Installation..."
     if command -v nvidia-smi &>/dev/null; then
-        echo "${INFO}Nvidia Driver Founded"
+        echo -e "${INFO}Nvidia Driver Founded"
     else
         echo -e "${WARNING}Nvidia Driver Not Found, Fallback to CPU"
         USE_CUDA=false

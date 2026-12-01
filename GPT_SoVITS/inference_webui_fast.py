@@ -49,7 +49,7 @@ logging.getLogger("torchaudio._extension").setLevel(logging.ERROR)
 infer_ttswebui = os.environ.get("infer_ttswebui", 9872)
 infer_ttswebui = int(infer_ttswebui)
 is_share = os.environ.get("is_share", "False")
-is_share = eval(is_share)
+is_share = str(is_share).lower() == "true"
 if "_CUDA_VISIBLE_DEVICES" in os.environ:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["_CUDA_VISIBLE_DEVICES"]
 
@@ -69,7 +69,7 @@ from tools.acceleration import cuda_graph_available, flash_attention_available
 from tools.assets import css, js, top_html
 from tools.i18n.i18n import I18nAuto, scan_language_list
 
-language = os.environ.get("language", "Auto")
+language = os.environ.get("language", "zh_CN")
 language = sys.argv[-1] if sys.argv[-1] in scan_language_list() else language
 i18n = I18nAuto(language=language)
 
@@ -583,10 +583,14 @@ with gr.Blocks(title="GPT-SoVITS WebUI", analytics_enabled=False, js=js, css=css
         gr.Markdown(value=i18n("后续将支持转音素、手工修改音素、语音合成分步执行。"))
 
 if __name__ == "__main__":
+    _allowed_paths = [p for p in os.environ.get("GRADIO_ALLOWED_PATHS", "").split(os.pathsep) if p]
+    if not _allowed_paths and os.path.isdir("/content"):
+        _allowed_paths = ["/content"]
     app.queue().launch(  # concurrency_count=511, max_size=1022
         server_name="0.0.0.0",
-        inbrowser=True,
+        inbrowser=not is_share and not os.environ.get("COLAB_RELEASE_TAG"),
         share=is_share,
         server_port=infer_ttswebui,
+        allowed_paths=_allowed_paths or None,
         # quiet=True,
     )
