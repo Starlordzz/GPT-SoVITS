@@ -34,7 +34,8 @@ g2pk2
 ko_pron
 opencc
 python_mecab_ko; sys_platform != 'win32'
-fastapi[standard]>=0.115.2
+fastapi[standard]>=0.115.2,<0.120.0
+starlette<0.50.0
 x_transformers
 torchmetrics<=1.5
 pydantic<=2.10.6
