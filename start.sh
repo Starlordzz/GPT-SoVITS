@@ -30,12 +30,18 @@ import | weights)
     shift
     exec bash "$SCRIPT_DIR/import-weights.sh" "$@"
     ;;
+separate | uvr | batch-songs)
+    shift
+    # 复用下方找到的 GPTSoVITS Python 直接运行批量歌曲三步分离
+    RUN_BATCH_SEPARATE="1"
+    ;;
 -h | --help | help)
     cat <<'EOF'
 Voice AI Studio 统一公共入口：
   bash start.sh                 启动统一中文 Web 控制台（默认端口 7860）
   bash start.sh --share         启动统一 Web 控制台并生成 Gradio 公网链接
   bash start.sh --port 7861     指定控制中心端口
+  bash start.sh separate ...    命令行批量歌曲三步提取（BS-Roformer -> HP5 -> FoxJoy 去混响）
   bash start.sh gsv             直接启动完整版 GPT-SoVITS（预处理/训练/推理，9874）
   bash start.sh infer           直接启动 GPT-SoVITS 纯推理（9872）
   bash start.sh applio          直接启动 Applio 歌声替换（6969）
@@ -72,4 +78,7 @@ fi
 
 export MPLBACKEND="Agg"
 export GRADIO_ANALYTICS_ENABLED="False"
+if [[ "${RUN_BATCH_SEPARATE:-0}" == "1" ]]; then
+    exec "$PYTHON_BIN" -u "$SCRIPT_DIR/tools/uvr5/batch_song_pipeline.py" "$@"
+fi
 exec "$PYTHON_BIN" -u "$SCRIPT_DIR/studio.py" "$@"
