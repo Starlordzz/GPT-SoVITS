@@ -279,10 +279,86 @@ SERVICES = {
 _BATCH_LOCK = threading.Lock()
 _BATCH_PROC: subprocess.Popen | None = None
 _BATCH_STOPPED = False
+_BATCH_STATE = "idle"  # idle | running | done | stopped | error
+_BATCH_RC: int | None = None
+_BATCH_LOGS: collections.deque[str] = collections.deque(maxlen=300)
+_BATCH_PROGRESS_LINE = ""
+
+
+def _batch_status_snapshot() -> tuple[str, str]:
+    with _BATCH_LOCK:
+        state = _BATCH_STATE
+        rc = _BATCH_RC
+        lines = list(_BATCH_LOGS)
+        prog = _BATCH_PROGRESS_LINE
+    if prog:
+        lines.append(prog)
+    log_text = "\n".join(lines) if lines else "暂无批处理日志。"
+    if state == "running":
+        badge = (
+            '<div class="studio-status"><span class="dot dot-warn"></span>'
+            '<strong>正在后台执行三步人声提取...</strong>（独立线程持续回收日志，刷新或关闭网页不会中断）</div>'
+        )
+    elif state == "done":
+        badge = '<div class="studio-status"><span class="dot dot-ok"></span><strong>批量处理完成</strong>（伴奏与主唱干声已分类保存，显存已释放）</div>'
+    elif state == "stopped":
+        badge = '<div class="studio-status"><span class="dot dot-idle"></span><strong>已手动停止批处理</strong>（显存已释放）</div>'
+    elif state == "error":
+        badge = f'<div class="studio-status studio-err"><span class="dot dot-err"></span><strong>批处理异常退出（exit={rc}）</strong>，请查看下方日志</div>'
+    else:
+        badge = '<div class="studio-status"><span class="dot dot-idle"></span><span>待命 · 可连续多次拖入单首歌曲自动累加进队列，建议先停止其他占显存服务</span></div>'
+    return badge, log_text
+
+
+def _batch_reader_thread(proc: subprocess.Popen) -> None:
+    """独立后台线程持续消费子进程管道，彻底避免浏览器休眠或 SSE 断连导致的管道写满死锁。"""
+    global _BATCH_PROC, _BATCH_STATE, _BATCH_RC, _BATCH_PROGRESS_LINE
+    assert proc.stdout is not None
+    buf = ""
+    try:
+        while True:
+            chunk = proc.stdout.read(512)
+            if not chunk:
+                break
+            buf += chunk
+            while "\n" in buf or "\r" in buf:
+                n_idx = buf.find("\n")
+                r_idx = buf.find("\r")
+                if r_idx != -1 and (n_idx == -1 or r_idx < n_idx):
+                    part = buf[:r_idx].strip()
+                    buf = buf[r_idx + 1 :]
+                    if part:
+                        with _BATCH_LOCK:
+                            _BATCH_PROGRESS_LINE = part
+                else:
+                    part = buf[:n_idx].strip()
+                    buf = buf[n_idx + 1 :]
+                    if part:
+                        with _BATCH_LOCK:
+                            _BATCH_PROGRESS_LINE = ""
+                            _BATCH_LOGS.append(part)
+        if buf.strip():
+            with _BATCH_LOCK:
+                _BATCH_PROGRESS_LINE = ""
+                _BATCH_LOGS.append(buf.strip())
+    finally:
+        rc = proc.wait()
+        with _BATCH_LOCK:
+            _BATCH_PROGRESS_LINE = ""
+            _BATCH_RC = rc
+            if _BATCH_STOPPED:
+                _BATCH_STATE = "stopped"
+                _BATCH_LOGS.append("[已停止] 用户手动终止了本次批处理。")
+            elif rc == 0:
+                _BATCH_STATE = "done"
+            else:
+                _BATCH_STATE = "error"
+            if _BATCH_PROC is proc:
+                _BATCH_PROC = None
 
 
 def _stop_batch_proc() -> str:
-    global _BATCH_PROC, _BATCH_STOPPED
+    global _BATCH_PROC, _BATCH_STOPPED, _BATCH_STATE
     with _BATCH_LOCK:
         proc = _BATCH_PROC
         if proc is None or proc.poll() is not None:
@@ -292,6 +368,7 @@ def _stop_batch_proc() -> str:
         pid = proc.pid
         _kill_proc_tree(pid)
         _BATCH_PROC = None
+        _BATCH_STATE = "stopped"
         return f"已强制停止批量歌曲分离任务（PID {pid}），显存已释放。"
 
 
@@ -349,6 +426,56 @@ def _batch_clear_queue(current_queue):
     return clear_staged_queue(current_queue)
 
 
+def _launch_batch_subprocess(cmd: list[str], py: str):
+    global _BATCH_PROC, _BATCH_STOPPED, _BATCH_STATE, _BATCH_RC, _BATCH_PROGRESS_LINE
+    with _BATCH_LOCK:
+        if _BATCH_PROC is not None and _BATCH_PROC.poll() is None:
+            badge, log_txt = _batch_status_snapshot()
+            yield badge, log_txt
+            return
+        _BATCH_STOPPED = False
+        _BATCH_STATE = "running"
+        _BATCH_RC = None
+        _BATCH_PROGRESS_LINE = ""
+        _BATCH_LOGS.clear()
+        _BATCH_LOGS.append("正在启动批量歌曲三步流水线（BS-Roformer -> HP5 -> FoxJoy 去混响）...")
+
+    env = os.environ.copy()
+    py_dir = str(Path(py).parent)
+    env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
+    lib_dir = str((Path(py).parent / ".." / "lib").resolve())
+    if os.path.isdir(lib_dir):
+        env["LD_LIBRARY_PATH"] = lib_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{REPO_ROOT / 'tools' / 'uvr5'}"
+    env["MPLBACKEND"] = "Agg"
+    env["PYTHONUNBUFFERED"] = "1"
+    env["TQDM_MININTERVAL"] = "2.0"
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    with _BATCH_LOCK:
+        _BATCH_PROC = proc
+
+    t = threading.Thread(target=_batch_reader_thread, args=(proc,), daemon=True)
+    t.start()
+
+    while True:
+        yield _batch_status_snapshot()
+        with _BATCH_LOCK:
+            still_running = _BATCH_STATE == "running"
+        if not still_running:
+            break
+        time.sleep(1.0)
+    yield _batch_status_snapshot()
+
+
 def _run_batch_song_separation(
     staged_queue,
     pending_drop,
@@ -361,7 +488,6 @@ def _run_batch_song_separation(
     keep_intermediate: bool,
     skip_existing: bool,
 ):
-    global _BATCH_PROC, _BATCH_STOPPED
     py = SERVICES["gsv_full"].python_bin()
     if not py:
         yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>未检测到 GPTSoVITS 环境</span></div>', "未检测到 GPTSoVITS Conda 环境，无法运行 UVR5 批量分离。"
@@ -380,12 +506,6 @@ def _run_batch_song_separation(
     if not file_list and not (input_dir or "").strip():
         yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>请先拖入歌曲或填写歌曲文件夹路径</span></div>', "请先多次拖入单首/多首歌曲加入待处理队列，或填写待处理歌曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs）。"
         return
-
-    with _BATCH_LOCK:
-        if _BATCH_PROC is not None and _BATCH_PROC.poll() is None:
-            yield '<div class="studio-status"><span class="dot dot-warn"></span><strong>已有批处理任务运行中</strong></div>', "已有批量歌曲分离任务正在执行，请等待完成或先点击「停止当前批处理」。"
-            return
-        _BATCH_STOPPED = False
 
     cmd = [
         py,
@@ -412,69 +532,40 @@ def _run_batch_song_separation(
     if not skip_existing:
         cmd.append("--overwrite")
 
-    env = os.environ.copy()
-    py_dir = str(Path(py).parent)
-    env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
-    lib_dir = str((Path(py).parent / ".." / "lib").resolve())
-    if os.path.isdir(lib_dir):
-        env["LD_LIBRARY_PATH"] = lib_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
-    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{REPO_ROOT / 'tools' / 'uvr5'}"
-    env["MPLBACKEND"] = "Agg"
-    env["PYTHONUNBUFFERED"] = "1"
+    yield from _launch_batch_subprocess(cmd, py)
 
-    running_badge = (
-        '<div class="studio-status"><span class="dot dot-warn"></span>'
-        '<strong>正在批量执行三步人声提取...</strong>（独立子进程运行，结束后自动释放全部显存）</div>'
-    )
-    logs: collections.deque[str] = collections.deque(maxlen=250)
-    logs.append("正在启动批量歌曲三步流水线（BS-Roformer -> HP5 -> FoxJoy 去混响）...")
-    yield running_badge, "\n".join(logs)
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(REPO_ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    with _BATCH_LOCK:
-        _BATCH_PROC = proc
-
-    assert proc.stdout is not None
-    last_emit = 0.0
-    try:
-        for line in proc.stdout:
-            text = line.rstrip("\r\n")
-            if text:
-                logs.append(text)
-            now = time.time()
-            if now - last_emit >= 0.4:
-                last_emit = now
-                yield running_badge, "\n".join(logs)
-        rc = proc.wait()
-    finally:
-        with _BATCH_LOCK:
-            was_stopped = _BATCH_STOPPED
-            if _BATCH_PROC is proc:
-                _BATCH_PROC = None
-
-    if was_stopped:
-        yield (
-            '<div class="studio-status"><span class="dot dot-idle"></span><strong>已手动停止批处理</strong>（显存已释放）</div>',
-            "\n".join(logs) + "\n[已停止] 用户手动终止了本次批处理。",
-        )
-    elif rc == 0:
-        yield (
-            '<div class="studio-status"><span class="dot dot-ok"></span><strong>批量处理完成</strong>（伴奏与主唱干声已分类保存，显存已释放）</div>',
-            "\n".join(logs),
-        )
-    else:
-        yield (
-            f'<div class="studio-status studio-err"><span class="dot dot-err"></span><strong>批处理异常退出（exit={rc}）</strong>，请查看下方日志</div>',
-            "\n".join(logs),
-        )
+def _resume_batch_from_intermediate(
+    output_dir: str,
+    remove_harmony: bool,
+    dereverb: bool,
+    export_format: str,
+    agg: int,
+    keep_intermediate: bool,
+):
+    py = SERVICES["gsv_full"].python_bin()
+    if not py:
+        yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>未检测到 GPTSoVITS 环境</span></div>', "未检测到 GPTSoVITS Conda 环境。"
+        return
+    cmd = [
+        py,
+        "-u",
+        str(REPO_ROOT / "tools/uvr5/batch_song_pipeline.py"),
+        "--output-dir",
+        (output_dir or "private_audio/separated_songs").strip(),
+        "--format",
+        export_format,
+        "--agg",
+        str(int(agg)),
+        "--resume-intermediate",
+    ]
+    if not remove_harmony:
+        cmd.append("--no-harmony")
+    if not dereverb:
+        cmd.append("--no-dereverb")
+    if keep_intermediate:
+        cmd.append("--keep-intermediate")
+    yield from _launch_batch_subprocess(cmd, py)
 
 
 def _cleanup_all() -> None:
@@ -945,6 +1036,8 @@ def build_portal() -> gr.Blocks:
                             )
                         with gr.Row():
                             btn_batch_start = gr.Button("开始批量处理", variant="primary")
+                            btn_batch_resume = gr.Button("从第一步中间产物续跑")
+                            btn_batch_refresh = gr.Button("刷新批处理进度")
                             btn_batch_stop = gr.Button("停止当前批处理", variant="stop")
 
                 batch_log_box = gr.Textbox(
@@ -991,6 +1084,23 @@ def build_portal() -> gr.Blocks:
                         batch_keep_inter,
                         batch_skip_existing,
                     ],
+                    [batch_status_html, batch_log_box],
+                )
+                btn_batch_resume.click(
+                    _resume_batch_from_intermediate,
+                    [
+                        batch_output_dir,
+                        batch_remove_harmony,
+                        batch_dereverb,
+                        batch_format,
+                        batch_agg,
+                        batch_keep_inter,
+                    ],
+                    [batch_status_html, batch_log_box],
+                )
+                btn_batch_refresh.click(
+                    _batch_status_snapshot,
+                    [],
                     [batch_status_html, batch_log_box],
                 )
                 btn_batch_stop.click(

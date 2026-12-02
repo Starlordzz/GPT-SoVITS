@@ -168,12 +168,15 @@ def format_staged_queue(queue: list[str]) -> str:
     return "\n".join(lines)
 
 
+DEFAULT_STAGE_DIR = REPO_ROOT / "private_audio" / ".batch_queue_tmp"
+
+
 def stage_uploaded_files(
     incoming_files,
     current_queue: list[str] | None,
     stage_dir: Path | None = None,
 ) -> tuple[list[str], str]:
-    """将单次/多次拖入或文件夹上传的文件持久化追加到暂存队列，避免 Gradio 清空上传框后丢文件。"""
+    """将单次/多次拖入或文件夹上传的文件持久化追加到暂存队列（落盘而非占用 /tmp 内存盘）。"""
     queue = list(current_queue or [])
     if not incoming_files:
         return queue, format_staged_queue(queue)
@@ -182,7 +185,7 @@ def stage_uploaded_files(
         incoming_files = [incoming_files]
 
     if stage_dir is None:
-        stage_dir = Path(tempfile.gettempdir()) / "gsv_batch_song_queue"
+        stage_dir = DEFAULT_STAGE_DIR
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     existing_resolved = {str(Path(p).resolve()) for p in queue if Path(p).is_file()}
@@ -237,7 +240,7 @@ def remove_last_staged(current_queue: list[str] | None) -> tuple[list[str], str]
     if queue:
         removed = Path(queue.pop())
         try:
-            if removed.parent.name == "gsv_batch_song_queue" and removed.is_file():
+            if removed.parent.name in {"gsv_batch_song_queue", ".batch_queue_tmp"} and removed.is_file():
                 removed.unlink(missing_ok=True)
         except OSError:
             pass
@@ -248,7 +251,7 @@ def clear_staged_queue(current_queue: list[str] | None) -> tuple[list[str], str]
     for p_str in list(current_queue or []):
         p = Path(p_str)
         try:
-            if p.parent.name == "gsv_batch_song_queue" and p.is_file():
+            if p.parent.name in {"gsv_batch_song_queue", ".batch_queue_tmp"} and p.is_file():
                 p.unlink(missing_ok=True)
         except OSError:
             pass
@@ -390,6 +393,26 @@ class TrackJob:
     skipped: bool = False
 
 
+def _find_existing_stage_file(folder: Path, stem: str, suffix_tag: str) -> Path | None:
+    if not folder.is_dir():
+        return None
+    for ext in ("wav", "flac", "mp3", "m4a"):
+        cand = folder / f"{stem}_{suffix_tag}.{ext}"
+        if cand.is_file() and cand.stat().st_size > 1024:
+            return cand
+    return None
+
+
+def _safe_unlink_if_temp(path: Path | None, tmp_root: Path) -> None:
+    if path is None:
+        return
+    try:
+        if path.resolve().is_relative_to(tmp_root.resolve()):
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def run_batch_pipeline(
     input_dir: str = "",
     files: list[str] | None = None,
@@ -400,16 +423,26 @@ def run_batch_pipeline(
     agg: int = 10,
     keep_intermediate: bool = False,
     skip_existing: bool = True,
+    resume_from_intermediate: bool = False,
     device: str | None = None,
     is_half: bool | None = None,
     roformer_batch_size: int = 0,
     log_fn=print,
 ) -> dict:
-    """执行批量歌曲三步提取流水线。"""
+    """执行批量歌曲三步提取流水线（临时目录落盘在输出目录下，避免 WSL /tmp 内存盘爆满）。"""
     t0 = time.time()
     fmt = export_format.lower().lstrip(".")
     if fmt not in {"wav", "flac", "mp3", "m4a"}:
         raise ValueError(f"不支持的导出格式：{export_format}")
+
+    out_root = Path(normalize_user_path(output_dir) or "private_audio/separated_songs")
+    if not out_root.is_absolute():
+        out_root = (REPO_ROOT / out_root).resolve()
+    ins_dir = out_root / "伴奏"
+    vocal_dir = out_root / "主唱干声"
+    inter_dir = out_root / "中间产物"
+    ins_dir.mkdir(parents=True, exist_ok=True)
+    vocal_dir.mkdir(parents=True, exist_ok=True)
 
     missing = check_required_models(remove_harmony=remove_harmony, dereverb=dereverb)
     if missing:
@@ -417,44 +450,76 @@ def run_batch_pipeline(
             f"缺少 UVR5 模型文件：{', '.join(missing)}（目录：{WEIGHT_ROOT}）"
         )
 
-    with tempfile.TemporaryDirectory(prefix="gsv_batch_songs_") as tmp_str:
+    # 临时工作目录放在输出根目录下的隐藏文件夹（磁盘空间），不占用 WSL2 /tmp tmpfs 内存盘
+    work_tmp_base = out_root / ".batch_tmp"
+    work_tmp_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run_", dir=str(work_tmp_base)) as tmp_str:
         tmp_root = Path(tmp_str)
         zip_dir = tmp_root / "00_zip"
         zip_dir.mkdir(parents=True, exist_ok=True)
-        audio_paths = collect_audio_files(input_dir=input_dir, files=files, zip_extract_dir=zip_dir)
-        if not audio_paths:
-            raise ValueError("未找到任何可处理的音频文件（支持 wav / mp3 / flac / m4a / ogg / aac / opus / zip）。")
 
-        out_root = Path(normalize_user_path(output_dir) or "private_audio/separated_songs")
-        if not out_root.is_absolute():
-            out_root = (REPO_ROOT / out_root).resolve()
-        ins_dir = out_root / "伴奏"
-        vocal_dir = out_root / "主唱干声"
-        inter_dir = out_root / "中间产物"
-        ins_dir.mkdir(parents=True, exist_ok=True)
-        vocal_dir.mkdir(parents=True, exist_ok=True)
+        jobs: list[TrackJob] = []
+        if resume_from_intermediate and not input_dir and not files:
+            s1_inter_dir = inter_dir / "01_总人声"
+            if not s1_inter_dir.is_dir():
+                raise ValueError(f"未找到第一步中间产物目录：{s1_inter_dir}")
+            inter_files = sorted(
+                [p for p in s1_inter_dir.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in AUDIO_EXTS],
+                key=lambda x: x.name.lower(),
+            )
+            if not inter_files:
+                raise ValueError(f"目录 {s1_inter_dir} 中没有任何第一步人声文件可续跑。")
+            for idx, p in enumerate(inter_files, start=1):
+                stem = p.stem[:-4] if p.stem.endswith("_总人声") else p.stem
+                out_ins = ins_dir / f"{stem}_伴奏.{fmt}"
+                out_voc = vocal_dir / f"{stem}_主唱干声.{fmt}"
+                job = TrackJob(
+                    index=idx,
+                    src_path=p,
+                    stem=stem,
+                    work_id=f"track_{idx:04d}",
+                    out_instrumental=out_ins,
+                    out_dry_vocal=out_voc,
+                    stage1_vocal_wav=p,
+                )
+                if skip_existing and out_voc.is_file():
+                    job.skipped = True
+                jobs.append(job)
+        else:
+            audio_paths = collect_audio_files(input_dir=input_dir, files=files, zip_extract_dir=zip_dir)
+            if not audio_paths:
+                raise ValueError("未找到任何可处理的音频文件（支持 wav / mp3 / flac / m4a / ogg / aac / opus / zip）。")
+            stems = _safe_unique_stems(audio_paths)
+            for idx, (src, stem) in enumerate(zip(audio_paths, stems), start=1):
+                out_ins = ins_dir / f"{stem}_伴奏.{fmt}"
+                out_voc = vocal_dir / f"{stem}_主唱干声.{fmt}"
+                job = TrackJob(
+                    index=idx,
+                    src_path=src,
+                    stem=stem,
+                    work_id=f"track_{idx:04d}",
+                    out_instrumental=out_ins,
+                    out_dry_vocal=out_voc,
+                )
+                if skip_existing and out_ins.is_file() and out_voc.is_file():
+                    job.skipped = True
+                elif skip_existing and out_ins.is_file():
+                    reused_s1 = _find_existing_stage_file(inter_dir / "01_总人声", stem, "总人声")
+                    if reused_s1 is not None:
+                        job.stage1_vocal_wav = reused_s1
+                jobs.append(job)
 
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         if is_half is None:
             is_half = device.startswith("cuda")
 
-        stems = _safe_unique_stems(audio_paths)
-        jobs: list[TrackJob] = []
-        for idx, (src, stem) in enumerate(zip(audio_paths, stems), start=1):
-            out_ins = ins_dir / f"{stem}_伴奏.{fmt}"
-            out_voc = vocal_dir / f"{stem}_主唱干声.{fmt}"
-            job = TrackJob(
-                index=idx,
-                src_path=src,
-                stem=stem,
-                work_id=f"track_{idx:04d}",
-                out_instrumental=out_ins,
-                out_dry_vocal=out_voc,
-            )
-            if skip_existing and out_ins.is_file() and out_voc.is_file():
-                job.skipped = True
-            jobs.append(job)
+        # 复用已生成的第二步去和声主唱（若有）
+        for job in jobs:
+            if not job.skipped and skip_existing and remove_harmony:
+                reused_s2 = _find_existing_stage_file(inter_dir / "02_主唱去和声", job.stem, "去和声主唱")
+                if reused_s2 is not None and (job.stage1_vocal_wav is not None or job.out_instrumental.is_file()):
+                    job.stage2_vocal_wav = reused_s2
 
         active_jobs = [j for j in jobs if not j.skipped]
         skipped_count = len(jobs) - len(active_jobs)
@@ -502,18 +567,22 @@ def run_batch_pipeline(
             d.mkdir(parents=True, exist_ok=True)
 
         # ------------------------------------------------------------------
-        # 预处理：统一转为 44100Hz 双声道 WAV，彻底避免单声道/中文路径/特殊字符崩溃
+        # 预处理：仅对尚未完成第一步的歌曲转为 44100Hz 双声道 WAV
         # ------------------------------------------------------------------
-        log_fn(f"\n[准备阶段] 标准化音频格式（44.1kHz 双声道 WAV），共 {len(active_jobs)} 首...")
-        for pos, job in enumerate(active_jobs, start=1):
-            try:
-                job.prep_wav = _prepare_44100_stereo_wav(job.src_path, prep_dir / f"{job.work_id}.wav")
-                log_fn(f"  [{pos}/{len(active_jobs)}] 就绪：{job.src_path.name}")
-            except Exception as e:
-                job.error = f"预处理失败：{e}"
-                log_fn(f"  [{pos}/{len(active_jobs)}] 失败：{job.src_path.name} -> {e}")
+        need_s1_jobs = [j for j in active_jobs if j.stage1_vocal_wav is None and j.stage2_vocal_wav is None]
+        if need_s1_jobs:
+            log_fn(f"\n[准备阶段] 标准化音频格式（44.1kHz 双声道 WAV），共 {len(need_s1_jobs)} 首...")
+            for pos, job in enumerate(need_s1_jobs, start=1):
+                try:
+                    job.prep_wav = _prepare_44100_stereo_wav(job.src_path, prep_dir / f"{job.work_id}.wav")
+                    log_fn(f"  [{pos}/{len(need_s1_jobs)}] 就绪：{job.src_path.name}")
+                except Exception as e:
+                    job.error = f"预处理失败：{e}"
+                    log_fn(f"  [{pos}/{len(need_s1_jobs)}] 失败：{job.src_path.name} -> {e}")
+        else:
+            log_fn("\n[第一步] 全部待处理歌曲均已命中既有总人声缓存，自动跳过 BS-Roformer。")
 
-        stage1_jobs = [j for j in active_jobs if not j.error and j.prep_wav is not None]
+        stage1_jobs = [j for j in need_s1_jobs if not j.error and j.prep_wav is not None]
 
         # ------------------------------------------------------------------
         # 第一步：model_bs_roformer_ep_317_sdr_12.9755（整批仅加载一次）
@@ -597,9 +666,18 @@ def run_batch_pipeline(
         # ------------------------------------------------------------------
         # 第二步：HP5_only_main_vocal（去和声，仅当歌曲有和声时做）
         # ------------------------------------------------------------------
-        stage2_jobs = [j for j in active_jobs if not j.error and j.stage1_vocal_wav is not None]
+        stage2_jobs = [
+            j
+            for j in active_jobs
+            if not j.error and j.stage1_vocal_wav is not None and j.stage2_vocal_wav is None
+        ]
+        reused_s2_count = sum(
+            1 for j in active_jobs if not j.error and j.stage2_vocal_wav is not None
+        )
+        if reused_s2_count:
+            log_fn(f"\n[第二步] 已有 {reused_s2_count} 首命中既有去和声主唱缓存，直接复用进入第三步。")
         if stage2_jobs and remove_harmony:
-            log_fn(f"\n[第二步 · {STEP2_MODEL}] 正在加载去和声模型（整批仅加载一次）...")
+            log_fn(f"\n[第二步 · {STEP2_MODEL}] 正在加载去和声模型（整批仅加载一次，共 {len(stage2_jobs)} 首）...")
             from vr import AudioPre
 
             hp5 = None
@@ -612,7 +690,7 @@ def run_batch_pipeline(
                 )
                 for pos, job in enumerate(stage2_jobs, start=1):
                     st = time.time()
-                    log_fn(f"  [第二步 {pos}/{len(stage2_jobs)}] 正在去除和声保留主唱：{job.src_path.name}")
+                    log_fn(f"  [第二步 {pos}/{len(stage2_jobs)}] 正在去除和声保留主唱：{job.stem}")
                     try:
                         assert job.stage1_vocal_wav is not None
                         ins_arg = str(s2_harmony_dir) if keep_intermediate else None
@@ -641,15 +719,15 @@ def run_batch_pipeline(
                                     inter_dir / "02_分离出的和声" / f"{job.stem}_和声.{fmt}",
                                     fmt,
                                 )
-                                out_harm.unlink(missing_ok=True)
+                                _safe_unlink_if_temp(out_harm, tmp_root)
 
-                        # 释放第一步临时总人声
-                        job.stage1_vocal_wav.unlink(missing_ok=True)
+                        # 仅清理临时目录中的第一步文件，绝不删除用户保留的中间产物
+                        _safe_unlink_if_temp(job.stage1_vocal_wav, tmp_root)
                         job.stage2_vocal_wav = out_main
                         log_fn(f"    ✓ 去和声完成（耗时 {time.time() - st:.1f}s）")
                     except Exception as e:
                         job.error = f"第二步 HP5 去和声失败：{e}"
-                        log_fn(f"    ✗ 失败：{job.src_path.name} -> {e}")
+                        log_fn(f"    ✗ 失败：{job.stem} -> {e}")
                         traceback.print_exc()
             finally:
                 if hp5 is not None:
@@ -670,7 +748,7 @@ def run_batch_pipeline(
         # ------------------------------------------------------------------
         stage3_jobs = [j for j in active_jobs if not j.error and j.stage2_vocal_wav is not None]
         if stage3_jobs and dereverb:
-            log_fn(f"\n[第三步 · {STEP3_MODEL}] 正在加载去混响模型（整批仅加载一次）...")
+            log_fn(f"\n[第三步 · {STEP3_MODEL}] 正在加载去混响模型（整批仅加载一次，共 {len(stage3_jobs)} 首）...")
             from mdxnet import MDXNetDereverb
 
             mdx = None
@@ -678,7 +756,7 @@ def run_batch_pipeline(
                 mdx = MDXNetDereverb(15)
                 for pos, job in enumerate(stage3_jobs, start=1):
                     st = time.time()
-                    log_fn(f"  [第三步 {pos}/{len(stage3_jobs)}] 正在去混响生成干声：{job.src_path.name}")
+                    log_fn(f"  [第三步 {pos}/{len(stage3_jobs)}] 正在去混响生成干声：{job.stem}")
                     try:
                         assert job.stage2_vocal_wav is not None
                         mdx._path_audio_(
@@ -702,13 +780,13 @@ def run_batch_pipeline(
                                 fmt,
                             )
 
-                        dry_wav.unlink(missing_ok=True)
-                        rev_wav.unlink(missing_ok=True)
-                        job.stage2_vocal_wav.unlink(missing_ok=True)
+                        _safe_unlink_if_temp(dry_wav, tmp_root)
+                        _safe_unlink_if_temp(rev_wav, tmp_root)
+                        _safe_unlink_if_temp(job.stage2_vocal_wav, tmp_root)
                         log_fn(f"    ✓ 已保存主唱干声：{job.out_dry_vocal.name}（耗时 {time.time() - st:.1f}s）")
                     except Exception as e:
                         job.error = f"第三步 FoxJoy 去混响失败：{e}"
-                        log_fn(f"    ✗ 失败：{job.src_path.name} -> {e}")
+                        log_fn(f"    ✗ 失败：{job.stem} -> {e}")
                         traceback.print_exc()
             finally:
                 if mdx is not None:
@@ -725,7 +803,7 @@ def run_batch_pipeline(
             for job in stage3_jobs:
                 assert job.stage2_vocal_wav is not None
                 _export_audio(job.stage2_vocal_wav, job.out_dry_vocal, fmt)
-                job.stage2_vocal_wav.unlink(missing_ok=True)
+                _safe_unlink_if_temp(job.stage2_vocal_wav, tmp_root)
 
     succeeded = [j for j in active_jobs if not j.error]
     failed = [j for j in active_jobs if j.error]
@@ -778,6 +856,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--agg", type=int, default=10, help="HP5 去和声激进程度（0~20，默认 10）")
     parser.add_argument("--keep-intermediate", action="store_true", help="保留中间产物（总人声、和声、混响）")
     parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的同名结果（默认跳过已处理歌曲）")
+    parser.add_argument(
+        "--resume-intermediate",
+        action="store_true",
+        help="直接从 <output-dir>/中间产物/01_总人声/ 断点续跑第二步与第三步（无需重跑 BS-Roformer）",
+    )
     parser.add_argument("--device", default=None, help="计算设备（默认自动选 cuda/cpu）")
     parser.add_argument("--fp32", action="store_true", help="强制使用 FP32 精度（默认 GPU 使用 FP16）")
     parser.add_argument("--batch-size", type=int, default=0, help="BS-Roformer batch_size（0 为按显存自动选择）")
@@ -796,6 +879,7 @@ def main() -> None:
         agg=args.agg,
         keep_intermediate=args.keep_intermediate,
         skip_existing=not args.overwrite,
+        resume_from_intermediate=args.resume_intermediate,
         device=args.device,
         is_half=False if args.fp32 else None,
         roformer_batch_size=args.batch_size,
