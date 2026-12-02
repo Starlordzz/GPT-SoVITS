@@ -68,6 +68,16 @@ def get_pretrained_list(suffix):
 pretraineds_list_d = get_pretrained_list("D")
 pretraineds_list_g = get_pretrained_list("G")
 
+default_titan_g = os.path.join(
+    pretraineds_custom_path_relative, "G-f048k-TITAN-Medium.pth"
+)
+default_titan_d = os.path.join(
+    pretraineds_custom_path_relative, "D-f048k-TITAN-Medium.pth"
+)
+has_default_titan_48k = os.path.isfile(default_titan_g) and os.path.isfile(
+    default_titan_d
+)
+
 
 def refresh_custom_pretraineds():
     return (
@@ -431,7 +441,7 @@ def train_tab():
                     label=i18n("Sampling Rate"),
                     info=i18n("The sampling rate of the audio files."),
                     choices=["32000", "40000", "48000"],
-                    value="40000",
+                    value="48000" if has_default_titan_48k else "40000",
                     interactive=True,
                 )
                 vocoder = gr.Dropdown(
@@ -804,11 +814,11 @@ def train_tab():
                     info=i18n(
                         "Utilizing custom pretrained models can lead to superior results, as selecting the most suitable pretrained models tailored to the specific use case can significantly enhance performance."
                     ),
-                    value=False,
+                    value=has_default_titan_48k,
                     interactive=True,
                 )
             with gr.Row():
-                with gr.Column(visible=False) as pretrained_custom_settings:
+                with gr.Column(visible=has_default_titan_48k) as pretrained_custom_settings:
                     with gr.Accordion(i18n("Pretrained Custom Settings")):
                         upload_pretrained = gr.File(
                             label=i18n("Upload Pretrained Model"),
@@ -824,6 +834,7 @@ def train_tab():
                                 "Select the custom pretrained model for the generator."
                             ),
                             choices=path_choices(sorted(pretraineds_list_g)),
+                            value=default_titan_g if has_default_titan_48k else None,
                             interactive=True,
                             allow_custom_value=True,
                         )
@@ -833,6 +844,7 @@ def train_tab():
                                 "Select the custom pretrained model for the discriminator."
                             ),
                             choices=path_choices(sorted(pretraineds_list_d)),
+                            value=default_titan_d if has_default_titan_48k else None,
                             interactive=True,
                             allow_custom_value=True,
                         )

@@ -323,8 +323,35 @@ def _package_batch_outputs(output_dir: str) -> tuple[str | None, str]:
     return str(zip_path), f"已打包 {len(files_to_zip)} 个音频文件（{size_mb:.1f} MB），点击上方文件即可下载。"
 
 
+def _batch_append_from_drop(incoming, current_queue):
+    from tools.uvr5.batch_song_pipeline import stage_uploaded_files
+
+    new_queue, preview = stage_uploaded_files(incoming, current_queue)
+    return new_queue, preview, None
+
+
+def _batch_append_from_btn(incoming, current_queue):
+    from tools.uvr5.batch_song_pipeline import stage_uploaded_files
+
+    new_queue, preview = stage_uploaded_files(incoming, current_queue)
+    return new_queue, preview
+
+
+def _batch_remove_last(current_queue):
+    from tools.uvr5.batch_song_pipeline import remove_last_staged
+
+    return remove_last_staged(current_queue)
+
+
+def _batch_clear_queue(current_queue):
+    from tools.uvr5.batch_song_pipeline import clear_staged_queue
+
+    return clear_staged_queue(current_queue)
+
+
 def _run_batch_song_separation(
-    files,
+    staged_queue,
+    pending_drop,
     input_dir: str,
     output_dir: str,
     remove_harmony: bool,
@@ -341,16 +368,17 @@ def _run_batch_song_separation(
         return
 
     file_list: list[str] = []
-    if files:
-        if not isinstance(files, (list, tuple)):
-            files = [files]
-        for item in files:
+    for source in (staged_queue, pending_drop):
+        if not source:
+            continue
+        items = source if isinstance(source, (list, tuple)) else [source]
+        for item in items:
             p = item if isinstance(item, (str, Path)) else getattr(item, "name", "")
-            if p:
+            if p and str(p) not in file_list:
                 file_list.append(str(p))
 
     if not file_list and not (input_dir or "").strip():
-        yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>请先上传歌曲或填写歌曲文件夹路径</span></div>', "请至少选择上传多首歌曲，或填写待处理歌曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs）。"
+        yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>请先拖入歌曲或填写歌曲文件夹路径</span></div>', "请先多次拖入单首/多首歌曲加入待处理队列，或填写待处理歌曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs）。"
         return
 
     with _BATCH_LOCK:
@@ -490,6 +518,15 @@ def _scan_local_assets() -> tuple[int, int, int, int]:
     return gpt_count, sovits_count, applio_count, audio_count
 
 
+def _is_applio_pretrained_filename(name: str) -> bool:
+    low = name.lower()
+    return low.endswith(".pth") and (
+        low.startswith(("g-f0", "d-f0", "f0g", "f0d", "g_", "d_"))
+        or "titan" in low
+        or "pretrain" in low
+    )
+
+
 def _import_weights_from_ui(files, target_target: str, applio_model_name: str) -> str:
     if not files:
         return "请先选择要归位的权重文件（支持 .zip / .ckpt / .pth / .index）。"
@@ -497,15 +534,33 @@ def _import_weights_from_ui(files, target_target: str, applio_model_name: str) -
         files = [files]
 
     saved: list[str] = []
+    applio_custom_pretrain_dir = REPO_ROOT / "applio" / "rvc" / "models" / "pretraineds" / "custom"
     for item in files:
         src = Path(item if isinstance(item, (str, Path)) else item.name)
         if not src.is_file():
             continue
         ext = src.suffix.lower()
-        if target_target == "Applio 歌声模型":
+        if target_target == "Applio 预训练底模 (G/D)":
+            applio_custom_pretrain_dir.mkdir(parents=True, exist_ok=True)
+            if ext == ".zip":
+                with zipfile.ZipFile(src, "r") as zf:
+                    for m in zf.infolist():
+                        if m.is_dir() or "__MACOSX" in m.filename:
+                            continue
+                        mp = Path(m.filename.replace("\\", "/"))
+                        if mp.suffix.lower() != ".pth":
+                            continue
+                        dst = applio_custom_pretrain_dir / mp.name
+                        with zf.open(m, "r") as rf, open(dst, "wb") as wf:
+                            shutil.copyfileobj(rf, wf)
+                        saved.append(str(dst.relative_to(REPO_ROOT)))
+            elif ext == ".pth":
+                dst = applio_custom_pretrain_dir / src.name
+                shutil.copy2(src, dst)
+                saved.append(str(dst.relative_to(REPO_ROOT)))
+        elif target_target == "Applio 歌声模型":
             model_name = (applio_model_name or src.stem).strip() or "my_singer"
             dst_dir = REPO_ROOT / "applio" / "logs" / model_name
-            dst_dir.mkdir(parents=True, exist_ok=True)
             if ext == ".zip":
                 with zipfile.ZipFile(src, "r") as zf:
                     for m in zf.infolist():
@@ -514,12 +569,24 @@ def _import_weights_from_ui(files, target_target: str, applio_model_name: str) -
                         mp = Path(m.filename.replace("\\", "/"))
                         if mp.suffix.lower() not in {".pth", ".index"}:
                             continue
-                        dst = dst_dir / mp.name
+                        target_folder = (
+                            applio_custom_pretrain_dir
+                            if _is_applio_pretrained_filename(mp.name)
+                            else dst_dir
+                        )
+                        target_folder.mkdir(parents=True, exist_ok=True)
+                        dst = target_folder / mp.name
                         with zf.open(m, "r") as rf, open(dst, "wb") as wf:
                             shutil.copyfileobj(rf, wf)
                         saved.append(str(dst.relative_to(REPO_ROOT)))
             elif ext in {".pth", ".index"}:
-                dst = dst_dir / src.name
+                target_folder = (
+                    applio_custom_pretrain_dir
+                    if _is_applio_pretrained_filename(src.name)
+                    else dst_dir
+                )
+                target_folder.mkdir(parents=True, exist_ok=True)
+                dst = target_folder / src.name
                 shutil.copy2(src, dst)
                 saved.append(str(dst.relative_to(REPO_ROOT)))
         else:
@@ -811,18 +878,34 @@ def build_portal() -> gr.Blocks:
                     "2. **第二步（可选）**：`HP5_only_main_vocal` → 对总人声去和声，只留主唱（原曲为单人清唱、无背景和声时取消勾选，减少音质损耗）\n"
                     "3. **第三步（默认开启）**：`onnx_dereverb_By_FoxJoy` → 对主唱去混响防电音，输出最终干声到 `<输出目录>/主唱干声/`"
                 )
+                batch_queue_state = gr.State([])
                 batch_status_html = gr.HTML(
-                    value='<div class="studio-status"><span class="dot dot-idle"></span><span>待命 · 建议在开始大批量分离前先停止其他占用显存的服务</span></div>'
+                    value='<div class="studio-status"><span class="dot dot-idle"></span><span>待命 · 可连续多次拖入单首歌曲自动累加进队列，建议先停止其他占显存服务</span></div>'
                 )
                 with gr.Row():
                     with gr.Column(scale=1):
                         batch_files = gr.File(
-                            label="批量上传原曲（支持多选 wav / mp3 / flac / m4a / ogg）",
+                            label="拖入或点击上传歌曲（每次拖入后自动加入下方队列并清空上传框，可连续多次拖入）",
                             file_count="multiple",
                             type="filepath",
+                            height=110,
+                        )
+                        with gr.Row():
+                            btn_batch_add_dir = gr.UploadButton(
+                                "选择整个文件夹追加",
+                                file_count="directory",
+                                type="filepath",
+                            )
+                            btn_batch_pop = gr.Button("移除最后一首")
+                            btn_batch_clear = gr.Button("清空队列")
+                        batch_queue_preview = gr.Textbox(
+                            label="待处理歌曲队列（支持多次拖入累加）",
+                            value="暂无已拖入歌曲（可连续多次拖入单首/多首音频或 .zip，也可在下方直接填文件夹路径）",
+                            lines=5,
+                            interactive=False,
                         )
                         batch_input_dir = gr.Textbox(
-                            label="或填写原曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs，可与上方上传同时使用）",
+                            label="或填写原曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs，可与上方队列合并处理）",
                             placeholder="例如：private_audio/songs 或 D:\\Music\\todo_songs",
                         )
                         batch_output_dir = gr.Textbox(
@@ -874,9 +957,30 @@ def build_portal() -> gr.Blocks:
                     batch_zip_msg = gr.Textbox(label="打包状态", interactive=False, lines=1)
                 batch_zip_file = gr.File(label="打包结果下载", interactive=False)
 
+                batch_files.upload(
+                    _batch_append_from_drop,
+                    [batch_files, batch_queue_state],
+                    [batch_queue_state, batch_queue_preview, batch_files],
+                )
+                btn_batch_add_dir.upload(
+                    _batch_append_from_btn,
+                    [btn_batch_add_dir, batch_queue_state],
+                    [batch_queue_state, batch_queue_preview],
+                )
+                btn_batch_pop.click(
+                    _batch_remove_last,
+                    [batch_queue_state],
+                    [batch_queue_state, batch_queue_preview],
+                )
+                btn_batch_clear.click(
+                    _batch_clear_queue,
+                    [batch_queue_state],
+                    [batch_queue_state, batch_queue_preview],
+                )
                 btn_batch_start.click(
                     _run_batch_song_separation,
                     [
+                        batch_queue_state,
                         batch_files,
                         batch_input_dir,
                         batch_output_dir,
@@ -908,12 +1012,13 @@ def build_portal() -> gr.Blocks:
                     "上传或拖入你的 `.zip` / `.ckpt` / `.pth` / `.index` 权重，自动放入正确目录（所有权重与音频均受 `.gitignore` 屏蔽，绝不上传 GitHub）。\n\n"
                     "- GPT-SoVITS 权重目录：`GPT_weights_v2Pro/`、`SoVITS_weights_v2Pro/`（也自动识别 Colab 产出的 `*_Auto_*`）\n"
                     "- Applio 歌手模型目录：`applio/logs/<模型名>/`\n"
+                    "- Applio 自定义预训练底模目录：`applio/rvc/models/pretraineds/custom/`（默认使用 `G-f048k-TITAN-Medium.pth` 与 `D-f048k-TITAN-Medium.pth`）\n"
                     "- 私有音频目录：`private_audio/`"
                 )
                 with gr.Row():
                     target_radio = gr.Radio(
                         label="权重归属模块",
-                        choices=["GPT-SoVITS 权重", "Applio 歌声模型"],
+                        choices=["GPT-SoVITS 权重", "Applio 歌声模型", "Applio 预训练底模 (G/D)"],
                         value="GPT-SoVITS 权重",
                     )
                     applio_name_input = gr.Textbox(

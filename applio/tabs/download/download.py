@@ -58,7 +58,8 @@ def save_drop_model(dropbox):
     return None
 
 
-json_url = "https://huggingface.co/IAHispano/Applio/raw/main/pretrains.json"
+hf_endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+json_url = f"{hf_endpoint}/IAHispano/Applio/raw/main/pretrains.json"
 
 
 def fetch_pretrained_data():
@@ -108,18 +109,23 @@ def get_pretrained_sample_rates(model):
 
 
 def get_file_size(url):
-    response = requests.head(url)
-    return int(response.headers.get("content-length", 0))
+    try:
+        response = requests.head(url, allow_redirects=True, timeout=30)
+        return int(response.headers.get("content-length", 0))
+    except Exception:
+        return 0
 
 
 def download_file(url, destination_path, progress_bar):
     os.makedirs(os.path.dirname(destination_path), exist_ok=True)
-    response = requests.get(url, stream=True)
-    block_size = 1024
+    response = requests.get(url, stream=True, allow_redirects=True, timeout=60)
+    response.raise_for_status()
+    block_size = 1024 * 64
     with open(destination_path, "wb") as file:
         for data in response.iter_content(block_size):
-            file.write(data)
-            progress_bar.update(len(data))
+            if data:
+                file.write(data)
+                progress_bar.update(len(data))
 
 
 def download_pretrained_model(model, sample_rate, url_g="", url_d=""):
@@ -138,9 +144,10 @@ def download_pretrained_model(model, sample_rate, url_g="", url_d=""):
     else:
         data = fetch_pretrained_data()
         paths = data[model][sample_rate]
+        base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
         tasks = [
             (
-                f"https://huggingface.co/{p}",
+                f"{base}/{p}",
                 os.path.join(save_path, os.path.basename(p)),
             )
             for p in [paths["D"], paths["G"]]

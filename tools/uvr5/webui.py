@@ -128,8 +128,34 @@ def uvr(model_name, inp_root, save_root_vocal, paths, save_root_ins, agg, format
     yield "\n".join(infos)
 
 
+def _uvr_append_from_drop(incoming, current_queue):
+    from tools.uvr5.batch_song_pipeline import stage_uploaded_files
+
+    new_queue, preview = stage_uploaded_files(incoming, current_queue)
+    return new_queue, preview, None
+
+
+def _uvr_append_from_btn(incoming, current_queue):
+    from tools.uvr5.batch_song_pipeline import stage_uploaded_files
+
+    return stage_uploaded_files(incoming, current_queue)
+
+
+def _uvr_remove_last(current_queue):
+    from tools.uvr5.batch_song_pipeline import remove_last_staged
+
+    return remove_last_staged(current_queue)
+
+
+def _uvr_clear_queue(current_queue):
+    from tools.uvr5.batch_song_pipeline import clear_staged_queue
+
+    return clear_staged_queue(current_queue)
+
+
 def run_three_step_batch(
     dir_input,
+    staged_queue,
     file_inputs,
     output_dir,
     remove_harmony,
@@ -144,10 +170,13 @@ def run_three_step_batch(
     from tools.uvr5.batch_song_pipeline import run_batch_pipeline
 
     files_list = []
-    if file_inputs:
-        for f in file_inputs:
+    for source in (staged_queue, file_inputs):
+        if not source:
+            continue
+        items = source if isinstance(source, (list, tuple)) else [source]
+        for f in items:
             p = f if isinstance(f, str) else getattr(f, "name", "")
-            if p:
+            if p and p not in files_list:
                 files_list.append(p)
 
     log_q: queue.Queue[str | None] = queue.Queue()
@@ -198,15 +227,32 @@ with gr.Blocks(title="UVR5 WebUI", analytics_enabled=False) as app:
                 "2. **第二步（可选）**：`HP5_only_main_vocal` → 去和声留主唱（单人清唱无和声时取消勾选以减少音质损耗）\n"
                 "3. **第三步（默认开启）**：`onnx_dereverb_By_FoxJoy` → 主唱去混响防电音，输出至 `<输出目录>/主唱干声/`"
             )
+            b_queue_state = gr.State([])
             with gr.Row():
                 with gr.Column():
-                    b_dir_input = gr.Textbox(
-                        label="输入待处理歌曲文件夹路径（支持 Windows 路径如 D:\\Songs）",
-                        placeholder="private_audio/songs 或 D:\\Music\\todo-songs",
-                    )
                     b_wav_inputs = gr.File(
                         file_count="multiple",
-                        label="或批量上传歌曲文件（可与上方文件夹同时使用）",
+                        type="filepath",
+                        height=110,
+                        label="拖入或点击上传歌曲（每次拖入后自动追加到下方队列并清空上传框，支持多次单首拖入或 .zip）",
+                    )
+                    with gr.Row():
+                        b_btn_add_dir = gr.UploadButton(
+                            "选择整个文件夹追加",
+                            file_count="directory",
+                            type="filepath",
+                        )
+                        b_btn_pop = gr.Button("移除最后一首")
+                        b_btn_clear = gr.Button("清空队列")
+                    b_queue_preview = gr.Textbox(
+                        label="待处理歌曲队列（可连续多次拖入累加）",
+                        value="暂无已拖入歌曲（可连续多次拖入单首/多首音频或 .zip，也可在下方直接填文件夹路径）",
+                        lines=5,
+                        interactive=False,
+                    )
+                    b_dir_input = gr.Textbox(
+                        label="或填写待处理歌曲文件夹路径（支持 Windows 路径如 D:\\Songs，可与上方队列合并）",
+                        placeholder="private_audio/songs 或 D:\\Music\\todo-songs",
                     )
                     b_out_dir = gr.Textbox(
                         label="输出根目录（自动创建 伴奏/ 与 主唱干声/）",
@@ -232,10 +278,31 @@ with gr.Blocks(title="UVR5 WebUI", analytics_enabled=False) as app:
                         b_keep_inter = gr.Checkbox(label="保留中间产物", value=False)
                     b_btn_run = gr.Button("开始批量三步提取", variant="primary")
             b_output_log = gr.Textbox(label="批处理进度与结果", lines=14, interactive=False)
+            b_wav_inputs.upload(
+                _uvr_append_from_drop,
+                [b_wav_inputs, b_queue_state],
+                [b_queue_state, b_queue_preview, b_wav_inputs],
+            )
+            b_btn_add_dir.upload(
+                _uvr_append_from_btn,
+                [b_btn_add_dir, b_queue_state],
+                [b_queue_state, b_queue_preview],
+            )
+            b_btn_pop.click(
+                _uvr_remove_last,
+                [b_queue_state],
+                [b_queue_state, b_queue_preview],
+            )
+            b_btn_clear.click(
+                _uvr_clear_queue,
+                [b_queue_state],
+                [b_queue_state, b_queue_preview],
+            )
             b_btn_run.click(
                 run_three_step_batch,
                 [
                     b_dir_input,
+                    b_queue_state,
                     b_wav_inputs,
                     b_out_dir,
                     b_remove_harmony,

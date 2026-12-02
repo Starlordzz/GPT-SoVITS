@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import traceback
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -85,8 +86,34 @@ def normalize_user_path(raw: str | None) -> str:
     return cleaned
 
 
-def collect_audio_files(input_dir: str = "", files: list[str] | None = None) -> list[Path]:
-    """收集待处理音频文件（支持文件夹与多文件上传，自动过滤隐藏文件与非音频）。"""
+def _expand_zip_to_dir(zip_path: Path, extract_root: Path) -> list[Path]:
+    extracted: list[Path] = []
+    dst_base = extract_root / zip_path.stem
+    dst_base.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for m in zf.infolist():
+            if m.is_dir() or "__MACOSX" in m.filename:
+                continue
+            mp = Path(m.filename.replace("\\", "/"))
+            if mp.name.startswith(".") or mp.suffix.lower() not in AUDIO_EXTS:
+                continue
+            dst = dst_base / mp.name
+            idx = 2
+            while dst.exists():
+                dst = dst_base / f"{mp.stem}_{idx}{mp.suffix}"
+                idx += 1
+            with zf.open(m, "r") as rf, open(dst, "wb") as wf:
+                shutil.copyfileobj(rf, wf)
+            extracted.append(dst)
+    return extracted
+
+
+def collect_audio_files(
+    input_dir: str = "",
+    files: list[str] | None = None,
+    zip_extract_dir: Path | None = None,
+) -> list[Path]:
+    """收集待处理音频文件（支持文件夹、多文件上传与 .zip 压缩包，自动过滤隐藏文件与非音频）。"""
     found: list[Path] = []
     seen: set[Path] = set()
 
@@ -94,6 +121,10 @@ def collect_audio_files(input_dir: str = "", files: list[str] | None = None) -> 
         if not p.is_file():
             return
         if p.name.startswith("."):
+            return
+        if p.suffix.lower() == ".zip" and zip_extract_dir is not None:
+            for ef in _expand_zip_to_dir(p, zip_extract_dir):
+                _add(ef)
             return
         if p.suffix.lower() not in AUDIO_EXTS:
             return
@@ -119,6 +150,109 @@ def collect_audio_files(input_dir: str = "", files: list[str] | None = None) -> 
             _add(p)
 
     return found
+
+
+def format_staged_queue(queue: list[str]) -> str:
+    if not queue:
+        return "暂无已拖入歌曲（可连续多次拖入单首/多首音频或 .zip，也可在下方直接填文件夹路径）"
+    lines = [f"当前待处理队列（共 {len(queue)} 个文件，可继续拖入追加）："]
+    for idx, p_str in enumerate(queue, start=1):
+        p = Path(p_str)
+        size_txt = ""
+        try:
+            mb = p.stat().st_size / (1024 * 1024)
+            size_txt = f" ({mb:.1f} MB)"
+        except OSError:
+            size_txt = " (文件不存在)"
+        lines.append(f"{idx}. {p.name}{size_txt}")
+    return "\n".join(lines)
+
+
+def stage_uploaded_files(
+    incoming_files,
+    current_queue: list[str] | None,
+    stage_dir: Path | None = None,
+) -> tuple[list[str], str]:
+    """将单次/多次拖入或文件夹上传的文件持久化追加到暂存队列，避免 Gradio 清空上传框后丢文件。"""
+    queue = list(current_queue or [])
+    if not incoming_files:
+        return queue, format_staged_queue(queue)
+
+    if not isinstance(incoming_files, (list, tuple)):
+        incoming_files = [incoming_files]
+
+    if stage_dir is None:
+        stage_dir = Path(tempfile.gettempdir()) / "gsv_batch_song_queue"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_resolved = {str(Path(p).resolve()) for p in queue if Path(p).is_file()}
+
+    for item in incoming_files:
+        raw = item if isinstance(item, (str, Path)) else getattr(item, "name", "")
+        if not raw:
+            continue
+        src = Path(str(raw))
+        if not src.is_file() or src.name.startswith("."):
+            continue
+        ext = src.suffix.lower()
+        if ext not in AUDIO_EXTS and ext != ".zip":
+            continue
+
+        # 避免重复添加完全相同的已暂存路径
+        try:
+            src_resolved = str(src.resolve())
+        except OSError:
+            src_resolved = str(src)
+        if src_resolved in existing_resolved:
+            continue
+
+        # 复制/硬链接到独立暂存目录，保留原始歌名，防止上传组件重置时被回收
+        dst = stage_dir / src.name
+        if dst.exists():
+            # 若已有同名但大小不同的文件则自动加序号，若大小一致且已在队列则跳过重复拖入
+            try:
+                if dst.stat().st_size == src.stat().st_size and str(dst.resolve()) in existing_resolved:
+                    continue
+            except OSError:
+                pass
+            n = 2
+            while (stage_dir / f"{src.stem}_{n}{src.suffix}").exists():
+                n += 1
+            dst = stage_dir / f"{src.stem}_{n}{src.suffix}"
+
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+        dst_str = str(dst.resolve())
+        queue.append(dst_str)
+        existing_resolved.add(dst_str)
+
+    return queue, format_staged_queue(queue)
+
+
+def remove_last_staged(current_queue: list[str] | None) -> tuple[list[str], str]:
+    queue = list(current_queue or [])
+    if queue:
+        removed = Path(queue.pop())
+        try:
+            if removed.parent.name == "gsv_batch_song_queue" and removed.is_file():
+                removed.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return queue, format_staged_queue(queue)
+
+
+def clear_staged_queue(current_queue: list[str] | None) -> tuple[list[str], str]:
+    for p_str in list(current_queue or []):
+        p = Path(p_str)
+        try:
+            if p.parent.name == "gsv_batch_song_queue" and p.is_file():
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return [], format_staged_queue([])
 
 
 def _safe_unique_stems(paths: list[Path]) -> list[str]:
@@ -283,78 +417,80 @@ def run_batch_pipeline(
             f"缺少 UVR5 模型文件：{', '.join(missing)}（目录：{WEIGHT_ROOT}）"
         )
 
-    audio_paths = collect_audio_files(input_dir=input_dir, files=files)
-    if not audio_paths:
-        raise ValueError("未找到任何可处理的音频文件（支持 wav / mp3 / flac / m4a / ogg / aac / opus）。")
-
-    out_root = Path(normalize_user_path(output_dir) or "private_audio/separated_songs")
-    if not out_root.is_absolute():
-        out_root = (REPO_ROOT / out_root).resolve()
-    ins_dir = out_root / "伴奏"
-    vocal_dir = out_root / "主唱干声"
-    inter_dir = out_root / "中间产物"
-    ins_dir.mkdir(parents=True, exist_ok=True)
-    vocal_dir.mkdir(parents=True, exist_ok=True)
-
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if is_half is None:
-        is_half = device.startswith("cuda")
-
-    stems = _safe_unique_stems(audio_paths)
-    jobs: list[TrackJob] = []
-    for idx, (src, stem) in enumerate(zip(audio_paths, stems), start=1):
-        out_ins = ins_dir / f"{stem}_伴奏.{fmt}"
-        out_voc = vocal_dir / f"{stem}_主唱干声.{fmt}"
-        job = TrackJob(
-            index=idx,
-            src_path=src,
-            stem=stem,
-            work_id=f"track_{idx:04d}",
-            out_instrumental=out_ins,
-            out_dry_vocal=out_voc,
-        )
-        if skip_existing and out_ins.is_file() and out_voc.is_file():
-            job.skipped = True
-        jobs.append(job)
-
-    active_jobs = [j for j in jobs if not j.skipped]
-    skipped_count = len(jobs) - len(active_jobs)
-
-    steps_desc = [f"1) {STEP1_MODEL}（人声+伴奏）"]
-    if remove_harmony:
-        steps_desc.append(f"2) {STEP2_MODEL}（去和声留主唱）")
-    else:
-        steps_desc.append("2) 跳过和声分离（单人清唱模式）")
-    if dereverb:
-        steps_desc.append(f"3) {STEP3_MODEL}（去混响防电音）")
-    else:
-        steps_desc.append("3) 跳过去混响")
-
-    log_fn("=" * 64)
-    log_fn(f"[批量歌曲处理] 共发现 {len(jobs)} 首歌曲（待处理 {len(active_jobs)} 首，跳过已存在 {skipped_count} 首）")
-    log_fn(f"[设备配置] device={device}, is_half={is_half}, 导出格式={fmt}")
-    log_fn(f"[输出目录] {out_root}")
-    log_fn(f"  - 伴奏目录（留作后期混音）：{ins_dir}")
-    log_fn(f"  - 主唱干声目录：{vocal_dir}")
-    log_fn("[执行流水线] " + "  ->  ".join(steps_desc))
-    log_fn("=" * 64)
-
-    if not active_jobs:
-        log_fn("[完成] 所有歌曲均已存在输出文件，已全部跳过。")
-        return {
-            "total": len(jobs),
-            "succeeded": 0,
-            "skipped": skipped_count,
-            "failed": 0,
-            "output_dir": str(out_root),
-            "ins_dir": str(ins_dir),
-            "vocal_dir": str(vocal_dir),
-            "elapsed": round(time.time() - t0, 1),
-        }
-
     with tempfile.TemporaryDirectory(prefix="gsv_batch_songs_") as tmp_str:
         tmp_root = Path(tmp_str)
+        zip_dir = tmp_root / "00_zip"
+        zip_dir.mkdir(parents=True, exist_ok=True)
+        audio_paths = collect_audio_files(input_dir=input_dir, files=files, zip_extract_dir=zip_dir)
+        if not audio_paths:
+            raise ValueError("未找到任何可处理的音频文件（支持 wav / mp3 / flac / m4a / ogg / aac / opus / zip）。")
+
+        out_root = Path(normalize_user_path(output_dir) or "private_audio/separated_songs")
+        if not out_root.is_absolute():
+            out_root = (REPO_ROOT / out_root).resolve()
+        ins_dir = out_root / "伴奏"
+        vocal_dir = out_root / "主唱干声"
+        inter_dir = out_root / "中间产物"
+        ins_dir.mkdir(parents=True, exist_ok=True)
+        vocal_dir.mkdir(parents=True, exist_ok=True)
+
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        if is_half is None:
+            is_half = device.startswith("cuda")
+
+        stems = _safe_unique_stems(audio_paths)
+        jobs: list[TrackJob] = []
+        for idx, (src, stem) in enumerate(zip(audio_paths, stems), start=1):
+            out_ins = ins_dir / f"{stem}_伴奏.{fmt}"
+            out_voc = vocal_dir / f"{stem}_主唱干声.{fmt}"
+            job = TrackJob(
+                index=idx,
+                src_path=src,
+                stem=stem,
+                work_id=f"track_{idx:04d}",
+                out_instrumental=out_ins,
+                out_dry_vocal=out_voc,
+            )
+            if skip_existing and out_ins.is_file() and out_voc.is_file():
+                job.skipped = True
+            jobs.append(job)
+
+        active_jobs = [j for j in jobs if not j.skipped]
+        skipped_count = len(jobs) - len(active_jobs)
+
+        steps_desc = [f"1) {STEP1_MODEL}（人声+伴奏）"]
+        if remove_harmony:
+            steps_desc.append(f"2) {STEP2_MODEL}（去和声留主唱）")
+        else:
+            steps_desc.append("2) 跳过和声分离（单人清唱模式）")
+        if dereverb:
+            steps_desc.append(f"3) {STEP3_MODEL}（去混响防电音）")
+        else:
+            steps_desc.append("3) 跳过去混响")
+
+        log_fn("=" * 64)
+        log_fn(f"[批量歌曲处理] 共发现 {len(jobs)} 首歌曲（待处理 {len(active_jobs)} 首，跳过已存在 {skipped_count} 首）")
+        log_fn(f"[设备配置] device={device}, is_half={is_half}, 导出格式={fmt}")
+        log_fn(f"[输出目录] {out_root}")
+        log_fn(f"  - 伴奏目录（留作后期混音）：{ins_dir}")
+        log_fn(f"  - 主唱干声目录：{vocal_dir}")
+        log_fn("[执行流水线] " + "  ->  ".join(steps_desc))
+        log_fn("=" * 64)
+
+        if not active_jobs:
+            log_fn("[完成] 所有歌曲均已存在输出文件，已全部跳过。")
+            return {
+                "total": len(jobs),
+                "succeeded": 0,
+                "skipped": skipped_count,
+                "failed": 0,
+                "output_dir": str(out_root),
+                "ins_dir": str(ins_dir),
+                "vocal_dir": str(vocal_dir),
+                "elapsed": round(time.time() - t0, 1),
+            }
+
         prep_dir = tmp_root / "00_prep"
         s1_vocal_dir = tmp_root / "01_vocal"
         s1_ins_dir = tmp_root / "01_ins"
