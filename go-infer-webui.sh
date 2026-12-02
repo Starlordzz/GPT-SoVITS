@@ -84,7 +84,7 @@ export language="${language:-zh_CN}"
 export is_share="${is_share:-False}"
 export is_half="${is_half:-True}"
 export infer_ttswebui="$PORT"
-export GRADIO_SERVER_NAME="${GRADIO_SERVER_NAME:-127.0.0.1}"
+export GRADIO_SERVER_NAME="${GRADIO_SERVER_NAME:-0.0.0.0}"
 export MPLBACKEND="Agg"
 export GRADIO_ANALYTICS_ENABLED="False"
 
@@ -100,6 +100,10 @@ if [[ "$USE_FAST" = true ]]; then
     TARGET_SCRIPT="GPT_SoVITS/inference_webui_fast.py"
 fi
 
+WSL_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo "[INFO] Python: $PYTHON_BIN"
-echo "[INFO] 启动中文推理界面: http://localhost:$PORT"
+echo "[INFO] 本机访问地址:         http://localhost:$PORT"
+if [[ -n "$WSL_IP" ]]; then
+    echo "[INFO] Windows 宿主机直连地址: http://$WSL_IP:$PORT"
+fi
 exec "$PYTHON_BIN" -u "$TARGET_SCRIPT" zh_CN
