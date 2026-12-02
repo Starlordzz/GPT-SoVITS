@@ -105,13 +105,15 @@ for group in ["mute", "mute_spin", "mute_spin-v2"]:
 print("[OK] Applio 静音训练模板已就绪")
 PYMUTE
 
-# 3. 预下载 Applio 核心底模（hubert / rmvpe / pretrained_v2）
+# 3. 预下载 Applio 核心底模（contentvec / rmvpe / fcpe + 默认 48k HiFi-GAN 预训练模型，其余采样率训练时按需自动拉取）
 echo "[INFO] 阶段 3/3：预下载 Applio 核心底模 (HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co})..."
 python - <<'PYPRE'
 import os, sys
 sys.path.insert(0, os.getcwd())
 from core import run_prerequisites_script
-run_prerequisites_script(pretraineds_hifigan=True, models=True, exe=False)
+from rvc.lib.tools.prerequisites_download import ensure_pretrained
+run_prerequisites_script(pretraineds_hifigan=False, models=True, exe=False)
+ensure_pretrained("HiFi-GAN", 48000)
 print("[SUCCESS] Applio 核心底模下载完成！")
 PYPRE
 

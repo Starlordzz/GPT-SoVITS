@@ -128,7 +128,7 @@ from tabs.terminal.terminal import TERMINAL_CSS, terminal_tab
 from core import run_prerequisites_script
 
 run_prerequisites_script(
-    pretraineds_hifigan=True,
+    pretraineds_hifigan=False,
     models=True,
     exe=True,
 )
