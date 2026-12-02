@@ -200,23 +200,61 @@ class ManagedService:
             self.started_at = None
             return f"已停止 {self.label}（PID {pid}）。"
 
-    def status_markdown(self, wsl_ip: str) -> str:
+    def status_html(self, wsl_ip: str) -> str:
         py = self.python_bin()
         if not py:
-            return f"**状态**：环境缺失（未找到 `{self.env_name}`）"
-        if self.is_running():
-            ready = _is_port_open(self.port)
-            elapsed = int(time.time() - (self.started_at or time.time()))
-            state_badge = "运行中（端口已就绪）" if ready else f"启动加载中（已耗时 {elapsed}s）"
-            links = [f"- 本机：`http://localhost:{self.port}`"]
-            if wsl_ip:
-                links.append(f"- Windows 宿主机（WSL IP）：`http://{wsl_ip}:{self.port}`")
+            return (
+                f'<div class="studio-status studio-err">'
+                f'<span class="dot dot-err"></span>'
+                f'<span>环境缺失：未找到 <code>{self.env_name}</code></span>'
+                f'</div>'
+            )
+
+        ready = _is_port_open(self.port)
+        if self.is_running() or ready:
+            if ready:
+                pid_txt = f"PID {self.proc.pid}" if self.is_running() else "外部进程运行中"
+                badge = f'<span class="dot dot-ok"></span><strong>运行中</strong>（{pid_txt} · 端口 {self.port}）'
+            else:
+                elapsed = int(time.time() - (self.started_at or time.time()))
+                badge = f'<span class="dot dot-warn"></span><strong>启动加载中...</strong>（已耗时 {elapsed}s · 端口 {self.port}）'
+
+            btns = []
             if self.public_url:
-                links.append(f"- 公网隧道：[{self.public_url}]({self.public_url})")
-            return f"**状态**：{state_badge} ｜ PID `{self.proc.pid}`\n" + "\n".join(links)
-        if _is_port_open(self.port):
-            return f"**状态**：端口 `{self.port}` 已被外部进程占用（可直接访问 `http://localhost:{self.port}`）"
-        return f"**状态**：未启动 ｜ 端口 `{self.port}` ｜ 环境 `{self.env_name}` 已就绪"
+                btns.append(
+                    f'<a class="studio-link-btn studio-link-primary" href="{self.public_url}" target="_blank" rel="noopener">直接打开公网界面 ↗</a>'
+                )
+            elif ready:
+                btns.append(
+                    f'<a class="studio-link-btn studio-link-primary" href="http://localhost:{self.port}" '
+                    f'onclick="event.preventDefault(); window.open(\'http://\' + window.location.hostname + \':{self.port}\', \'_blank\');">'
+                    f'直接打开界面 ↗</a>'
+                )
+
+            sub_links = [
+                f'<a class="studio-sub-link" href="http://localhost:{self.port}" target="_blank" rel="noopener">localhost:{self.port}</a>'
+            ]
+            if wsl_ip:
+                sub_links.append(
+                    f'<a class="studio-sub-link" href="http://{wsl_ip}:{self.port}" target="_blank" rel="noopener">{wsl_ip}:{self.port}</a>'
+                )
+            if self.public_url:
+                sub_links.append(
+                    f'<a class="studio-sub-link" href="{self.public_url}" target="_blank" rel="noopener">{self.public_url}</a>'
+                )
+
+            return (
+                f'<div class="studio-status">{badge}</div>'
+                f'<div class="studio-links">{"".join(btns)}</div>'
+                f'<div class="studio-sub-links">{" · ".join(sub_links)}</div>'
+            )
+
+        return (
+            f'<div class="studio-status">'
+            f'<span class="dot dot-idle"></span>'
+            f'<span>未启动 · 端口 <code>{self.port}</code> · 环境 <code>{self.env_name}</code> 已就绪</span>'
+            f'</div>'
+        )
 
     def tail_logs(self, lines: int = 40) -> str:
         with self._lock:
@@ -380,7 +418,71 @@ STUDIO_CSS = """
   padding-bottom: 12px;
   margin-bottom: 12px;
 }
+.studio-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  margin: 8px 0;
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.dot-ok { background: #22c55e; }
+.dot-warn { background: #f59e0b; }
+.dot-idle { background: #64748b; }
+.dot-err { background: #ef4444; }
+.studio-links {
+  margin: 10px 0 6px 0;
+}
+.studio-link-btn {
+  display: inline-block;
+  padding: 6px 14px;
+  border-radius: var(--studio-radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none !important;
+  cursor: pointer;
+}
+.studio-link-primary {
+  background: var(--studio-accent);
+  color: #ffffff !important;
+}
+.studio-link-primary:hover {
+  opacity: 0.9;
+}
+.studio-sub-links {
+  font-size: 12px;
+  color: var(--studio-muted);
+  margin-bottom: 6px;
+  word-break: break-all;
+}
+.studio-sub-link {
+  color: #60a5fa !important;
+  text-decoration: underline !important;
+}
 """
+
+
+def _wait_until_ready(svc: ManagedService, use_share: bool, wsl_ip: str, start_msg: str, timeout: int = 45):
+    yield start_msg, svc.status_html(wsl_ip), svc.tail_logs(25)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not svc.is_running():
+            yield f"{svc.label} 启动异常退出，请展开下方日志查看原因。", svc.status_html(wsl_ip), svc.tail_logs(35)
+            return
+        port_ok = _is_port_open(svc.port)
+        if port_ok and (not use_share or svc.public_url):
+            ready_url = svc.public_url or f"http://localhost:{svc.port}"
+            yield f"{svc.label} 已就绪，请点击卡片上的「直接打开界面」进入（{ready_url}）。", svc.status_html(wsl_ip), svc.tail_logs(25)
+            return
+        time.sleep(1.0)
+        yield f"{svc.label} 启动加载中...", svc.status_html(wsl_ip), svc.tail_logs(25)
+    yield f"{svc.label} 仍在后台加载中，可稍候点击「刷新状态与日志」。", svc.status_html(wsl_ip), svc.tail_logs(30)
 
 
 def build_portal() -> gr.Blocks:
@@ -401,9 +503,9 @@ def build_portal() -> gr.Blocks:
     def refresh_all():
         return (
             render_overview(),
-            SERVICES["gsv_full"].status_markdown(wsl_ip),
-            SERVICES["gsv_infer"].status_markdown(wsl_ip),
-            SERVICES["applio"].status_markdown(wsl_ip),
+            SERVICES["gsv_full"].status_html(wsl_ip),
+            SERVICES["gsv_infer"].status_html(wsl_ip),
+            SERVICES["applio"].status_html(wsl_ip),
             SERVICES["gsv_full"].tail_logs(25),
             SERVICES["gsv_infer"].tail_logs(25),
             SERVICES["applio"].tail_logs(25),
@@ -413,7 +515,8 @@ def build_portal() -> gr.Blocks:
         svc = SERVICES["gsv_full"]
         py = svc.python_bin()
         if not py:
-            return "未检测到 GPTSoVITS 环境。", svc.status_markdown(wsl_ip), svc.tail_logs()
+            yield "未检测到 GPTSoVITS 环境。", svc.status_html(wsl_ip), svc.tail_logs()
+            return
         msg = svc.start(
             [py, "-u", "webui.py", "zh_CN"],
             {
@@ -423,18 +526,19 @@ def build_portal() -> gr.Blocks:
                 "is_half": "True",
             },
         )
-        return msg, svc.status_markdown(wsl_ip), svc.tail_logs()
+        yield from _wait_until_ready(svc, use_share, wsl_ip, msg, timeout=45)
 
     def stop_gsv_full():
         svc = SERVICES["gsv_full"]
         msg = svc.stop()
-        return msg, svc.status_markdown(wsl_ip), svc.tail_logs()
+        return msg, svc.status_html(wsl_ip), svc.tail_logs()
 
     def start_gsv_infer(use_share: bool, use_fast: bool):
         svc = SERVICES["gsv_infer"]
         py = svc.python_bin()
         if not py:
-            return "未检测到 GPTSoVITS 环境。", svc.status_markdown(wsl_ip), svc.tail_logs()
+            yield "未检测到 GPTSoVITS 环境。", svc.status_html(wsl_ip), svc.tail_logs()
+            return
         script = "GPT_SoVITS/inference_webui_fast.py" if use_fast else "GPT_SoVITS/inference_webui.py"
         msg = svc.start(
             [py, "-u", script, "zh_CN"],
@@ -447,37 +551,38 @@ def build_portal() -> gr.Blocks:
                 "GRADIO_SERVER_NAME": "0.0.0.0",
             },
         )
-        return msg, svc.status_markdown(wsl_ip), svc.tail_logs()
+        yield from _wait_until_ready(svc, use_share, wsl_ip, msg, timeout=60)
 
     def stop_gsv_infer():
         svc = SERVICES["gsv_infer"]
         msg = svc.stop()
-        return msg, svc.status_markdown(wsl_ip), svc.tail_logs()
+        return msg, svc.status_html(wsl_ip), svc.tail_logs()
 
     def start_applio(use_share: bool):
         svc = SERVICES["applio"]
         py = svc.python_bin()
         if not py:
-            return "未检测到 Applio 环境。", svc.status_markdown(wsl_ip), svc.tail_logs()
+            yield "未检测到 Applio 环境。", svc.status_html(wsl_ip), svc.tail_logs()
+            return
         cmd = [py, "-u", "app.py", "--port", str(svc.port), "--server-name", "0.0.0.0"]
         if use_share:
             cmd.append("--share")
         msg = svc.start(cmd, {})
-        return msg, svc.status_markdown(wsl_ip), svc.tail_logs()
+        yield from _wait_until_ready(svc, use_share, wsl_ip, msg, timeout=45)
 
     def stop_applio():
         svc = SERVICES["applio"]
         msg = svc.stop()
-        return msg, svc.status_markdown(wsl_ip), svc.tail_logs()
+        return msg, svc.status_html(wsl_ip), svc.tail_logs()
 
     def stop_all_services():
         msgs = [svc.stop() for svc in SERVICES.values()]
         return (
             " ｜ ".join(msgs),
             render_overview(),
-            SERVICES["gsv_full"].status_markdown(wsl_ip),
-            SERVICES["gsv_infer"].status_markdown(wsl_ip),
-            SERVICES["applio"].status_markdown(wsl_ip),
+            SERVICES["gsv_full"].status_html(wsl_ip),
+            SERVICES["gsv_infer"].status_html(wsl_ip),
+            SERVICES["applio"].status_html(wsl_ip),
         )
 
     with gr.Blocks(title="Voice AI Studio — GPT-SoVITS & Applio 统一入口", css=STUDIO_CSS) as demo:
@@ -499,14 +604,14 @@ def build_portal() -> gr.Blocks:
                 with gr.Row():
                     with gr.Column(elem_classes=["studio-card"]):
                         gr.Markdown("### GPT-SoVITS 完整全流程\n预处理（UVR5 / 切分 / ASR / 标注）→ 训练 → 推理")
-                        gsv_full_status = gr.Markdown(value=lambda: SERVICES["gsv_full"].status_markdown(wsl_ip))
+                        gsv_full_status = gr.HTML(value=lambda: SERVICES["gsv_full"].status_html(wsl_ip))
                         with gr.Row():
                             btn_start_gsv_full = gr.Button("启动全流程", variant="primary")
                             btn_stop_gsv_full = gr.Button("停止")
 
                     with gr.Column(elem_classes=["studio-card"]):
                         gr.Markdown("### GPT-SoVITS 纯推理\n直接加载本地 `.ckpt` + `.pth` 合成中文语音")
-                        gsv_infer_status = gr.Markdown(value=lambda: SERVICES["gsv_infer"].status_markdown(wsl_ip))
+                        gsv_infer_status = gr.HTML(value=lambda: SERVICES["gsv_infer"].status_html(wsl_ip))
                         fast_toggle = gr.Checkbox(label="启用并行加速推理版", value=False)
                         with gr.Row():
                             btn_start_gsv_infer = gr.Button("启动纯推理", variant="primary")
@@ -514,7 +619,7 @@ def build_portal() -> gr.Blocks:
 
                     with gr.Column(elem_classes=["studio-card"]):
                         gr.Markdown("### Applio 歌声替换\nAI 翻唱、RMVPE 音高提取与歌手模型训练")
-                        applio_status = gr.Markdown(value=lambda: SERVICES["applio"].status_markdown(wsl_ip))
+                        applio_status = gr.HTML(value=lambda: SERVICES["applio"].status_html(wsl_ip))
                         with gr.Row():
                             btn_start_applio = gr.Button("启动 Applio", variant="primary")
                             btn_stop_applio = gr.Button("停止")
