@@ -53,6 +53,7 @@ if [[ -z "$PYTHON_BIN" ]]; then
     exit 1
 fi
 
+export LD_LIBRARY_PATH="$(dirname "$PYTHON_BIN")/../lib:${LD_LIBRARY_PATH:-}"
 export MPLBACKEND="Agg"
 export GRADIO_ANALYTICS_ENABLED="False"
 

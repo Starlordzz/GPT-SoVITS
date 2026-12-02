@@ -34,10 +34,10 @@ done
 
 echo "[INFO] Applio 安装配置: DEVICE=$DEVICE | SOURCE=$SOURCE"
 
-# 1. 安装 Conda ffmpeg（免 sudo，兼容 WSL2 与 Colab）
+# 1. 安装 Conda ffmpeg 与 portaudio（免 sudo，兼容 WSL2 与 Colab，修复 sounddevice 缺少 PortAudio 报错）
 if command -v conda &>/dev/null; then
-    echo "[INFO] 安装 Conda ffmpeg..."
-    conda install --yes --quiet -c conda-forge ffmpeg
+    echo "[INFO] 安装 Conda ffmpeg 与 portaudio..."
+    conda install --yes --quiet -c conda-forge ffmpeg portaudio
 fi
 
 PYPI_INDEX="https://pypi.org/simple"

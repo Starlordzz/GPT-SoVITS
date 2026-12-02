@@ -2048,6 +2048,9 @@ with gr.Blocks(title="GPT-SoVITS WebUI", analytics_enabled=False, js=js, css=css
                     port_val = str(port_str).strip() or "6969"
                     applio_env = os.environ.copy()
                     applio_env["PATH"] = os.path.dirname(applio_py) + os.pathsep + applio_env.get("PATH", "")
+                    applio_lib = os.path.abspath(os.path.join(os.path.dirname(applio_py), "..", "lib"))
+                    if os.path.isdir(applio_lib):
+                        applio_env["LD_LIBRARY_PATH"] = applio_lib + os.pathsep + applio_env.get("LD_LIBRARY_PATH", "")
                     applio_env["MPLBACKEND"] = "Agg"
                     applio_env["PYTHONUNBUFFERED"] = "1"
                     cmd = [applio_py, "-u", "app.py", "--port", port_val, "--server-name", "0.0.0.0"]
