@@ -1991,87 +1991,86 @@ with gr.Blocks(title="GPT-SoVITS WebUI", analytics_enabled=False, js=js, css=css
                 ],
             )
 
-        with gr.TabItem("2-RVC-歌声替换与变声"):
+        with gr.TabItem("2-Applio-歌声替换与变声"):
             gr.Markdown(
                 value=(
-                    "### RVC 歌声替换 / AI 翻唱（内置于本仓库 `rvc/`，使用独立 Python 3.12 环境 `RVC`）\n"
-                    "- 默认端口：`7865`；模型存放位置：`rvc/assets/weights/`（`.pth`）与 `rvc/assets/indices/`（`.index`）。\n"
-                    "- 首次使用请先创建独立环境并运行 `bash rvc/install_rvc.sh --device CU128 --source HF`（详见 `docs/cn/RVC歌声替换与全流程使用指南.md`）。"
+                    "### Applio 歌声替换 / AI 翻唱（内置于本仓库 `applio/`，使用独立 Python 3.12 环境 `Applio`）\n"
+                    "- 默认端口：`6969`；训练产出与模型存放位置：`applio/logs/<模型名>/`（`.pth` 与 `.index`）。\n"
+                    "- 首次使用请先创建独立环境并运行 `bash applio/install_applio.sh --device CU128 --source HF-Mirror`（详见 `docs/cn/Applio歌声替换与全流程使用指南.md`）。"
                 )
             )
             with gr.Row():
-                rvc_port_box = gr.Textbox(label="RVC WebUI 端口", value="7865", interactive=True)
-                open_rvc_btn = gr.Button("开启 RVC 歌声替换 WebUI", variant="primary", visible=True)
-                close_rvc_btn = gr.Button("关闭 RVC 歌声替换 WebUI", variant="primary", visible=False)
-            rvc_info_box = gr.Textbox(label="RVC 进程状态", lines=3)
+                applio_port_box = gr.Textbox(label="Applio WebUI 端口", value="6969", interactive=True)
+                open_applio_btn = gr.Button("开启 Applio 歌声替换 WebUI", variant="primary", visible=True)
+                close_applio_btn = gr.Button("关闭 Applio 歌声替换 WebUI", variant="primary", visible=False)
+            applio_info_box = gr.Textbox(label="Applio 进程状态", lines=3)
 
-            p_rvc_state = {"proc": None}
+            p_applio_state = {"proc": None}
 
-            def _find_rvc_python():
-                env_py = os.environ.get("RVC_PYTHON", "")
+            def _find_applio_python():
+                env_py = os.environ.get("APPLIO_PYTHON", "")
                 if env_py and os.path.isfile(env_py):
                     return env_py
                 home = os.path.expanduser("~")
                 candidates = [
-                    os.path.join(home, ".local/share/wsl-dev/toolchains/miniforge3/envs/RVC/bin/python"),
-                    os.path.join(home, ".local/share/wsl-dev/conda-envs/RVC/bin/python"),
-                    os.path.join(home, "miniforge3/envs/RVC/bin/python"),
-                    os.path.join(home, "miniconda3/envs/RVC/bin/python"),
-                    os.path.join(home, "anaconda3/envs/RVC/bin/python"),
-                    "/opt/miniforge/envs/RVC/bin/python",
-                    "/opt/conda/envs/RVC/bin/python",
-                    os.path.join(now_dir, "rvc", ".venv", "bin", "python"),
-                    os.path.join(now_dir, "rvc", ".venv", "Scripts", "python.exe"),
+                    os.path.join(home, ".local/share/wsl-dev/toolchains/miniforge3/envs/Applio/bin/python"),
+                    os.path.join(home, ".local/share/wsl-dev/conda-envs/Applio/bin/python"),
+                    os.path.join(home, "miniforge3/envs/Applio/bin/python"),
+                    os.path.join(home, "miniconda3/envs/Applio/bin/python"),
+                    os.path.join(home, "anaconda3/envs/Applio/bin/python"),
+                    "/opt/miniforge/envs/Applio/bin/python",
+                    "/opt/conda/envs/Applio/bin/python",
+                    os.path.join(now_dir, "applio", ".venv", "bin", "python"),
+                    os.path.join(now_dir, "applio", ".venv", "Scripts", "python.exe"),
                 ]
                 for cand in candidates:
                     if os.path.isfile(cand):
                         return cand
                 return None
 
-            def toggle_rvc_webui(port_str):
-                proc = p_rvc_state["proc"]
+            def toggle_applio_webui(port_str):
+                proc = p_applio_state["proc"]
                 if proc is None or proc.poll() is not None:
-                    rvc_dir = os.path.join(now_dir, "rvc")
-                    if not os.path.isfile(os.path.join(rvc_dir, "webui.py")):
+                    applio_dir = os.path.join(now_dir, "applio")
+                    if not os.path.isfile(os.path.join(applio_dir, "app.py")):
                         return (
-                            "未找到 rvc/webui.py，请确认仓库完整。",
+                            "未找到 applio/app.py，请确认仓库完整。",
                             {"__type__": "update", "visible": True},
                             {"__type__": "update", "visible": False},
                         )
-                    rvc_py = _find_rvc_python()
-                    if not rvc_py:
+                    applio_py = _find_applio_python()
+                    if not applio_py:
                         return (
-                            "未检测到独立 Conda 环境 RVC（Python 3.12）。请先执行：conda create -n RVC python=3.12 -y && conda activate RVC && bash rvc/install_rvc.sh --device CU128 --source HF",
+                            "未检测到独立 Conda 环境 Applio（Python 3.12）。请先执行：conda create -n Applio python=3.12 -y && conda activate Applio && bash applio/install_applio.sh --device CU128 --source HF-Mirror",
                             {"__type__": "update", "visible": True},
                             {"__type__": "update", "visible": False},
                         )
-                    port_val = str(port_str).strip() or "7865"
-                    rvc_env = os.environ.copy()
-                    rvc_env["PATH"] = os.path.dirname(rvc_py) + os.pathsep + rvc_env.get("PATH", "")
-                    rvc_env["language"] = "zh_CN"
-                    rvc_env["MPLBACKEND"] = "Agg"
-                    rvc_env["PYTHONUNBUFFERED"] = "1"
-                    cmd = [rvc_py, "-u", "webui.py", "--port", port_val, "--noautoopen"]
+                    port_val = str(port_str).strip() or "6969"
+                    applio_env = os.environ.copy()
+                    applio_env["PATH"] = os.path.dirname(applio_py) + os.pathsep + applio_env.get("PATH", "")
+                    applio_env["MPLBACKEND"] = "Agg"
+                    applio_env["PYTHONUNBUFFERED"] = "1"
+                    cmd = [applio_py, "-u", "app.py", "--port", port_val, "--server-name", "0.0.0.0"]
                     if is_share:
-                        cmd.append("--colab")
-                    p_rvc_state["proc"] = Popen(cmd, cwd=rvc_dir, env=rvc_env)
-                    msg = f"RVC 歌声替换 WebUI 已启动（PID={p_rvc_state['proc'].pid}），端口 {port_val}。请访问 http://localhost:{port_val}（Colab 请查看控制台输出的 gradio.live 链接）。"
+                        cmd.append("--share")
+                    p_applio_state["proc"] = Popen(cmd, cwd=applio_dir, env=applio_env)
+                    msg = f"Applio 歌声替换 WebUI 已启动（PID={p_applio_state['proc'].pid}），端口 {port_val}。请访问 http://localhost:{port_val}（Colab 请查看控制台输出的 gradio.live 链接）。"
                     return (
                         msg,
                         {"__type__": "update", "visible": False},
                         {"__type__": "update", "visible": True},
                     )
                 else:
-                    kill_process(proc.pid, "RVC歌声替换WebUI")
-                    p_rvc_state["proc"] = None
+                    kill_process(proc.pid, "Applio歌声替换WebUI")
+                    p_applio_state["proc"] = None
                     return (
-                        "RVC 歌声替换 WebUI 已关闭。",
+                        "Applio 歌声替换 WebUI 已关闭。",
                         {"__type__": "update", "visible": True},
                         {"__type__": "update", "visible": False},
                     )
 
-            open_rvc_btn.click(toggle_rvc_webui, [rvc_port_box], [rvc_info_box, open_rvc_btn, close_rvc_btn])
-            close_rvc_btn.click(toggle_rvc_webui, [rvc_port_box], [rvc_info_box, open_rvc_btn, close_rvc_btn])
+            open_applio_btn.click(toggle_applio_webui, [applio_port_box], [applio_info_box, open_applio_btn, close_applio_btn])
+            close_applio_btn.click(toggle_applio_webui, [applio_port_box], [applio_info_box, open_applio_btn, close_applio_btn])
 
     _allowed_paths = [p for p in os.environ.get("GRADIO_ALLOWED_PATHS", "").split(os.pathsep) if p]
     if not _allowed_paths and os.path.isdir("/content"):
