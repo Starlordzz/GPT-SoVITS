@@ -1,5 +1,18 @@
 # GPT-SoVITS 全流程 + Applio 歌声替换使用指南（本地 WSL2 / Windows & Google Colab）
 
+## 零、统一公共入口（推荐，只记这一个命令）
+
+- **WSL2 / Linux**：
+  ```bash
+  bash start.sh           # 打开统一中文 Web 控制中心（默认端口 7860）
+  bash start.sh --share   # 同时生成 Gradio 公网链接（可绕过本地 TUN 代理）
+  ```
+- **Windows**：直接双击根目录的 [start.bat](../../start.bat)。
+- 控制中心内可一键启停 **GPT-SoVITS 完整全流程（9874）**、**GPT-SoVITS 纯推理（9872）**、**Applio 歌声替换（6969）**，支持网页拖放一键归位本地权重、查看实时日志、一键停止全部服务释放显存，并汇总全部 Google Colab 云端入口。
+- 命令行快捷直达子命令：`bash start.sh gsv` / `bash start.sh infer` / `bash start.sh applio` / `bash start.sh import <权重路径>`。
+
+---
+
 本仓库集成了 **完整 GPT-SoVITS（预处理 → 训练 → 推理）** 与 **Applio（RVC-v2 现代版歌声替换 / AI 翻唱）**，两套环境完全隔离互不冲突，且**所有私有音频与训练权重均受 Git 双重屏蔽，绝不上传 GitHub**。
 
 | 模块 | 功能覆盖 | 独立环境 | 默认端口 | 本地一键启动 | Colab 网页版 |
