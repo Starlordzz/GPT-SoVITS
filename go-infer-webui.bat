@@ -4,6 +4,7 @@ set "SCRIPT_DIR=%~dp0"
 set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 cd /d "%SCRIPT_DIR%"
 
+set "PYTHONPATH=%SCRIPT_DIR%;%SCRIPT_DIR%\GPT_SoVITS;%PYTHONPATH%"
 set "language=zh_CN"
 set "is_share=False"
 set "is_half=True"

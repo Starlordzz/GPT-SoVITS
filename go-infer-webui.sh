@@ -79,6 +79,7 @@ if [[ -z "$PYTHON_BIN" ]]; then
     exit 1
 fi
 
+export PYTHONPATH="$SCRIPT_DIR:$SCRIPT_DIR/GPT_SoVITS:${PYTHONPATH:-}"
 export language="${language:-zh_CN}"
 export is_share="${is_share:-False}"
 export is_half="${is_half:-True}"
