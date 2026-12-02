@@ -211,3 +211,18 @@ cython_debug/
 *.wma
 private_audio/
 datasets/
+
+# RVC models, weights, training logs & caches (never upload to GitHub)
+rvc/assets/hubert_base/
+rvc/assets/rmvpe/
+rvc/assets/pretrained/
+rvc/assets/pretrained_v2/
+rvc/assets/pymss_weights/*
+!rvc/assets/pymss_weights/.gitignore
+rvc/assets/weights/*.pth
+rvc/assets/indices/*.index
+rvc/logs/
+rvc/opt/
+rvc/TEMP/
+rvc/.model-downloads/
+rvc/.venv/
