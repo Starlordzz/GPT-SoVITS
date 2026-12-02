@@ -597,7 +597,7 @@ if __name__ == "__main__":
     if not _allowed_paths and os.path.isdir("/content"):
         _allowed_paths = ["/content"]
     app.queue().launch(  # concurrency_count=511, max_size=1022
-        server_name="0.0.0.0",
+        server_name=os.environ.get("GRADIO_SERVER_NAME", "0.0.0.0"),
         inbrowser=not is_share and not os.environ.get("COLAB_RELEASE_TAG"),
         share=is_share,
         server_port=infer_ttswebui,

@@ -84,6 +84,7 @@ export language="${language:-zh_CN}"
 export is_share="${is_share:-False}"
 export is_half="${is_half:-True}"
 export infer_ttswebui="$PORT"
+export GRADIO_SERVER_NAME="${GRADIO_SERVER_NAME:-127.0.0.1}"
 export MPLBACKEND="Agg"
 export GRADIO_ANALYTICS_ENABLED="False"
 
@@ -100,5 +101,5 @@ if [[ "$USE_FAST" = true ]]; then
 fi
 
 echo "[INFO] Python: $PYTHON_BIN"
-echo "[INFO] 启动中文推理界面: http://127.0.0.1:$PORT"
+echo "[INFO] 启动中文推理界面: http://localhost:$PORT"
 exec "$PYTHON_BIN" -u "$TARGET_SCRIPT" zh_CN
