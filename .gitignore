@@ -6,7 +6,7 @@ env
 runtime
 .idea
 output
-logs
+/logs
 SoVITS_weights*/
 GPT_weights*/
 TEMP
@@ -36,6 +36,7 @@ downloads/
 eggs/
 .eggs/
 lib/
+!applio/rvc/lib/
 lib64/
 parts/
 sdist/

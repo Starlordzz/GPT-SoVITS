@@ -11,6 +11,8 @@
 *.bin
 *.wav
 *.txt
+!requirements.txt
+!requirements-engine.txt
 *.zip
 *.png
 *.safetensors
@@ -19,7 +21,11 @@ assets/audios
 assets/datasets
 assets/config.json
 
-logs
+logs/*
+!logs/mute/
+!logs/mute_spin/
+!logs/mute_spin-v2/
+!logs/reference/
 rvc/models
 env*/
 .env*/

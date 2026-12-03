@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import gc
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -28,6 +30,7 @@ import tempfile
 import time
 import traceback
 import zipfile
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1012,6 +1015,143 @@ def _run_step_on_track(
     raise ValueError(f"不支持的模型后端：{backend}")
 
 
+_STEP_WORKER_STATE: dict = {}
+
+
+def _cleanup_step_worker() -> None:
+    backend = _STEP_WORKER_STATE.pop("backend", "")
+    runner = _STEP_WORKER_STATE.pop("runner", None)
+    if runner is not None:
+        _unload_step_runner(backend, runner)
+
+
+def _init_step_worker(
+    model_name: str,
+    device: str,
+    is_half: bool,
+    agg: int,
+    roformer_batch_size: int,
+) -> None:
+    _activate_runtime(change_cwd=False)
+    atexit.register(_cleanup_step_worker)
+    backend, runner = _load_step_runner(
+        model_name,
+        device=device,
+        is_half=is_half,
+        agg=agg,
+        roformer_batch_size=roformer_batch_size,
+        log_fn=lambda msg: None,
+    )
+    _STEP_WORKER_STATE["backend"] = backend
+    _STEP_WORKER_STATE["runner"] = runner
+    _STEP_WORKER_STATE["model_name"] = model_name
+
+
+def _execute_single_job_in_step(
+    *,
+    backend: str,
+    runner,
+    model_name: str,
+    step_idx: int,
+    total_steps: int,
+    step_slug: str,
+    work_id: str,
+    stem: str,
+    in_wav_path: Path,
+    prep_dir: Path,
+    pri_dir: Path,
+    sec_dir: Path,
+    tmp_root: Path,
+    inter_dir: Path,
+    out_instrumental: Path,
+    out_dry_vocal: Path,
+    fmt: str,
+    need_secondary: bool,
+    keep_intermediate: bool,
+    agg: int,
+    log_fn=print,
+) -> Path | None:
+    temp_reencoded: Path | None = None
+    in_wav = in_wav_path
+    if in_wav.suffix.lower() != ".wav":
+        temp_reencoded = prep_dir / f"{work_id}_s{step_idx:02d}.wav"
+        in_wav = _prepare_44100_stereo_wav(in_wav, temp_reencoded)
+
+    job_pri_dir = pri_dir / work_id
+    job_sec_dir = sec_dir / work_id
+    pri_wav, sec_wav = _run_step_on_track(
+        backend,
+        runner,
+        model_name,
+        in_wav,
+        job_pri_dir,
+        job_sec_dir,
+        need_secondary=need_secondary,
+        agg=agg,
+        log_fn=log_fn,
+    )
+
+    if step_idx == 1 and sec_wav is not None:
+        _export_audio(sec_wav, out_instrumental, fmt)
+    elif step_idx > 1 and keep_intermediate and sec_wav is not None:
+        _export_audio(
+            sec_wav,
+            inter_dir
+            / f"{step_idx:02d}_{step_slug}_分离轨"
+            / f"{stem}_step{step_idx:02d}_分离轨.{fmt}",
+            fmt,
+        )
+
+    if step_idx == total_steps:
+        _export_audio(pri_wav, out_dry_vocal, fmt)
+    elif keep_intermediate:
+        _export_audio(
+            pri_wav,
+            inter_dir / f"{step_idx:02d}_{step_slug}" / f"{stem}_step{step_idx:02d}.{fmt}",
+            fmt,
+        )
+
+    _safe_unlink_if_temp(sec_wav, tmp_root)
+    _safe_unlink_if_temp(temp_reencoded, tmp_root)
+    _safe_unlink_if_temp(in_wav_path, tmp_root)
+    if step_idx == total_steps:
+        _safe_unlink_if_temp(pri_wav, tmp_root)
+        return None
+    return pri_wav
+
+
+def _run_step_job_worker(payload: dict) -> tuple[int, str | None, float, str | None]:
+    st = time.time()
+    idx = int(payload["index"])
+    try:
+        next_wav = _execute_single_job_in_step(
+            backend=_STEP_WORKER_STATE["backend"],
+            runner=_STEP_WORKER_STATE["runner"],
+            model_name=_STEP_WORKER_STATE["model_name"],
+            step_idx=int(payload["step_idx"]),
+            total_steps=int(payload["total_steps"]),
+            step_slug=str(payload["step_slug"]),
+            work_id=str(payload["work_id"]),
+            stem=str(payload["stem"]),
+            in_wav_path=Path(payload["in_wav"]),
+            prep_dir=Path(payload["prep_dir"]),
+            pri_dir=Path(payload["pri_dir"]),
+            sec_dir=Path(payload["sec_dir"]),
+            tmp_root=Path(payload["tmp_root"]),
+            inter_dir=Path(payload["inter_dir"]),
+            out_instrumental=Path(payload["out_instrumental"]),
+            out_dry_vocal=Path(payload["out_dry_vocal"]),
+            fmt=str(payload["fmt"]),
+            need_secondary=bool(payload["need_secondary"]),
+            keep_intermediate=bool(payload["keep_intermediate"]),
+            agg=int(payload["agg"]),
+            log_fn=lambda msg: None,
+        )
+        return idx, (str(next_wav) if next_wav is not None else None), time.time() - st, None
+    except Exception as e:
+        return idx, None, time.time() - st, f"{e}\n{traceback.format_exc()}"
+
+
 def run_batch_pipeline(
     input_dir: str = "",
     files: list[str] | None = None,
@@ -1028,6 +1168,7 @@ def run_batch_pipeline(
     device: str | None = None,
     is_half: bool | None = None,
     roformer_batch_size: int = 0,
+    workers: int = 1,
     log_fn=print,
 ) -> dict:
     """执行批量歌曲自定义工作流人声提取流水线（临时目录落盘在输出目录下，避免 /tmp 内存盘爆满）。"""
@@ -1035,6 +1176,7 @@ def run_batch_pipeline(
     import torch
 
     t0 = time.time()
+    workers = max(1, int(workers or 1))
     fmt = export_format.lower().lstrip(".")
     if fmt not in {"wav", "flac", "mp3", "m4a"}:
         raise ValueError(f"不支持的导出格式：{export_format}")
@@ -1181,7 +1323,9 @@ def run_batch_pipeline(
         log_fn(
             f"[批量歌曲工作流] 共发现 {len(jobs)} 首歌曲（待处理 {len(active_jobs)} 首，跳过已存在 {skipped_count} 首）"
         )
-        log_fn(f"[设备配置] device={device}, is_half={is_half}, 导出格式={fmt}, 步数={total_steps}")
+        log_fn(
+            f"[设备配置] device={device}, is_half={is_half}, 导出格式={fmt}, 步数={total_steps}, 并行数={workers}"
+        )
         log_fn(f"[输出目录] {out_root}")
         log_fn(f"  - 伴奏目录（第 1 步非人声轨，供后期混音）：{ins_dir}")
         log_fn(f"  - 主唱干声目录（最终步输出）：{vocal_dir}")
@@ -1214,21 +1358,45 @@ def run_batch_pipeline(
         # 预处理：仅对尚未完成第 1 步的歌曲转为 44100Hz 双声道 WAV
         need_s1_jobs = [j for j in active_jobs if j.completed_step == 0]
         if need_s1_jobs:
+            prep_workers = min(workers, len(need_s1_jobs))
             log_fn(
-                f"\n[准备阶段] 标准化音频格式（44.1kHz 双声道 WAV），共 {len(need_s1_jobs)} 首..."
+                f"\n[准备阶段] 标准化音频格式（44.1kHz 双声道 WAV），共 {len(need_s1_jobs)} 首"
+                + (f"（并行 {prep_workers} 路）..." if prep_workers > 1 else "...")
             )
-            for pos, job in enumerate(need_s1_jobs, start=1):
-                tracker.update(stage_name="准备输入音频", current_song=job.stem)
-                try:
-                    job.prep_wav = _prepare_44100_stereo_wav(
-                        job.src_path, prep_dir / f"{job.work_id}.wav"
-                    )
-                    job.current_wav = job.prep_wav
-                    log_fn(f"  [{pos}/{len(need_s1_jobs)}] 就绪：{job.src_path.name}")
-                except Exception as e:
-                    job.error = f"预处理失败：{e}"
-                    tracker.update(failed_songs=tracker.failed_songs + 1)
-                    log_fn(f"  [{pos}/{len(need_s1_jobs)}] 失败：{job.src_path.name} -> {e}")
+            if prep_workers > 1:
+                tracker.update(stage_name=f"并行准备输入音频（{prep_workers} 路）", current_song="")
+                with ThreadPoolExecutor(max_workers=prep_workers) as prep_pool:
+                    fut_map = {
+                        prep_pool.submit(
+                            _prepare_44100_stereo_wav,
+                            job.src_path,
+                            prep_dir / f"{job.work_id}.wav",
+                        ): job
+                        for job in need_s1_jobs
+                    }
+                    for pos, fut in enumerate(as_completed(fut_map), start=1):
+                        job = fut_map[fut]
+                        try:
+                            job.prep_wav = fut.result()
+                            job.current_wav = job.prep_wav
+                            log_fn(f"  [{pos}/{len(need_s1_jobs)}] 就绪：{job.src_path.name}")
+                        except Exception as e:
+                            job.error = f"预处理失败：{e}"
+                            tracker.update(failed_songs=tracker.failed_songs + 1)
+                            log_fn(f"  [{pos}/{len(need_s1_jobs)}] 失败：{job.src_path.name} -> {e}")
+            else:
+                for pos, job in enumerate(need_s1_jobs, start=1):
+                    tracker.update(stage_name="准备输入音频", current_song=job.stem)
+                    try:
+                        job.prep_wav = _prepare_44100_stereo_wav(
+                            job.src_path, prep_dir / f"{job.work_id}.wav"
+                        )
+                        job.current_wav = job.prep_wav
+                        log_fn(f"  [{pos}/{len(need_s1_jobs)}] 就绪：{job.src_path.name}")
+                    except Exception as e:
+                        job.error = f"预处理失败：{e}"
+                        tracker.update(failed_songs=tracker.failed_songs + 1)
+                        log_fn(f"  [{pos}/{len(need_s1_jobs)}] 失败：{job.src_path.name} -> {e}")
         else:
             log_fn("\n[第 1 步] 全部待处理歌曲均已命中既有中间产物缓存，自动跳过。")
 
@@ -1258,121 +1426,166 @@ def run_batch_pipeline(
             sec_dir.mkdir(parents=True, exist_ok=True)
             need_secondary = (step_idx == 1) or keep_intermediate
 
+            step_workers = min(workers, len(step_jobs))
             tracker.update(
                 stage_idx=step_idx,
                 stage_name=f"加载第 {step_idx}/{total_steps} 步模型 · {model_name}",
                 current_song="",
             )
             log_fn(
-                f"\n[第 {step_idx}/{total_steps} 步 · {model_name}] 正在加载模型（整批仅加载一次，共 {len(step_jobs)} 首）..."
+                f"\n[第 {step_idx}/{total_steps} 步 · {model_name}] 正在加载模型（共 {len(step_jobs)} 首，并行 {step_workers} 路）..."
             )
 
-            backend = ""
-            runner = None
-            try:
-                backend, runner = _load_step_runner(
-                    model_name,
-                    device=device,
-                    is_half=is_half,
-                    agg=agg,
-                    roformer_batch_size=roformer_batch_size,
-                    log_fn=log_fn,
+            def _mark_job_done(job: TrackJob, next_wav: Path | None, dt: float) -> None:
+                if step_idx == total_steps:
+                    job.current_wav = None
+                else:
+                    job.current_wav = next_wav
+                job.completed_step = step_idx
+                counts = list(tracker.step_done_counts)
+                counts[step_idx - 1] += 1
+                tracker.update(
+                    step_done_counts=counts,
+                    stage_done=counts[step_idx - 1],
+                    step_elapsed=dt,
+                    note=f"[第 {step_idx} 步 · {model_name}] {job.stem} ({dt:.1f}s)",
                 )
-                for pos, job in enumerate(step_jobs, start=1):
-                    st = time.time()
+                if step_idx == 1 and step_idx == total_steps:
+                    log_fn(
+                        f"    ✓ 已保存伴奏与主唱干声：{job.out_dry_vocal.name}（耗时 {dt:.1f}s）"
+                    )
+                elif step_idx == 1:
+                    log_fn(
+                        f"    ✓ 已保存伴奏：{job.out_instrumental.name}（耗时 {dt:.1f}s）"
+                    )
+                elif step_idx == total_steps:
+                    log_fn(
+                        f"    ✓ 已保存主唱干声：{job.out_dry_vocal.name}（耗时 {dt:.1f}s）"
+                    )
+                else:
+                    log_fn(f"    ✓ 第 {step_idx} 步完成：{job.stem}（耗时 {dt:.1f}s）")
+
+            def _mark_job_failed(job: TrackJob, err_text: str) -> None:
+                job.error = f"第 {step_idx} 步 {model_name} 失败：{err_text.splitlines()[0]}"
+                tracker.update(failed_songs=tracker.failed_songs + 1)
+                log_fn(f"    ✗ 失败：{job.stem} -> {err_text.splitlines()[0]}")
+                log_fn(err_text)
+
+            if step_workers > 1:
+                job_by_idx = {j.index: j for j in step_jobs}
+                mp_ctx = multiprocessing.get_context("spawn")
+                with ProcessPoolExecutor(
+                    max_workers=step_workers,
+                    mp_context=mp_ctx,
+                    initializer=_init_step_worker,
+                    initargs=(model_name, device, is_half, agg, roformer_batch_size),
+                ) as pool:
                     tracker.update(
                         stage_idx=step_idx,
-                        stage_name=f"第 {step_idx}/{total_steps} 步 · {model_name}",
-                        current_song=job.stem,
+                        stage_name=f"第 {step_idx}/{total_steps} 步（并行 {step_workers} 路）· {model_name}",
+                        current_song=f"并行处理 {len(step_jobs)} 首",
                         stage_done=tracker.step_done_counts[step_idx - 1],
                         stage_total=len(jobs),
                     )
-                    log_fn(
-                        f"  [第 {step_idx}/{total_steps} 步 {pos}/{len(step_jobs)}] {model_name} 处理：{job.stem}"
-                    )
-                    try:
+                    fut_map = {}
+                    for job in step_jobs:
                         assert job.current_wav is not None
-                        in_wav = job.current_wav
-                        temp_reencoded: Path | None = None
-                        if in_wav.suffix.lower() != ".wav":
-                            temp_reencoded = prep_dir / f"{job.work_id}_s{step_idx:02d}.wav"
-                            in_wav = _prepare_44100_stereo_wav(in_wav, temp_reencoded)
+                        payload = {
+                            "index": job.index,
+                            "step_idx": step_idx,
+                            "total_steps": total_steps,
+                            "step_slug": step_slug,
+                            "work_id": job.work_id,
+                            "stem": job.stem,
+                            "in_wav": str(job.current_wav),
+                            "prep_dir": str(prep_dir),
+                            "pri_dir": str(pri_dir),
+                            "sec_dir": str(sec_dir),
+                            "tmp_root": str(tmp_root),
+                            "inter_dir": str(inter_dir),
+                            "out_instrumental": str(job.out_instrumental),
+                            "out_dry_vocal": str(job.out_dry_vocal),
+                            "fmt": fmt,
+                            "need_secondary": need_secondary,
+                            "keep_intermediate": keep_intermediate,
+                            "agg": agg,
+                        }
+                        fut_map[pool.submit(_run_step_job_worker, payload)] = job
 
-                        pri_wav, sec_wav = _run_step_on_track(
-                            backend,
-                            runner,
-                            model_name,
-                            in_wav,
-                            pri_dir,
-                            sec_dir,
-                            need_secondary=need_secondary,
-                            agg=agg,
-                            log_fn=log_fn,
-                        )
-
-                        if step_idx == 1 and sec_wav is not None:
-                            _export_audio(sec_wav, job.out_instrumental, fmt)
-                        elif step_idx > 1 and keep_intermediate and sec_wav is not None:
-                            _export_audio(
-                                sec_wav,
-                                inter_dir
-                                / f"{step_idx:02d}_{step_slug}_分离轨"
-                                / f"{job.stem}_step{step_idx:02d}_分离轨.{fmt}",
-                                fmt,
-                            )
-
-                        if step_idx == total_steps:
-                            _export_audio(pri_wav, job.out_dry_vocal, fmt)
-                        elif keep_intermediate:
-                            _export_audio(
-                                pri_wav,
-                                inter_dir
-                                / f"{step_idx:02d}_{step_slug}"
-                                / f"{job.stem}_step{step_idx:02d}.{fmt}",
-                                fmt,
-                            )
-
-                        _safe_unlink_if_temp(sec_wav, tmp_root)
-                        _safe_unlink_if_temp(temp_reencoded, tmp_root)
-                        _safe_unlink_if_temp(job.current_wav, tmp_root)
-                        if step_idx == total_steps:
-                            _safe_unlink_if_temp(pri_wav, tmp_root)
-                            job.current_wav = None
-                        else:
-                            job.current_wav = pri_wav
-                        job.completed_step = step_idx
-
-                        dt = time.time() - st
-                        counts = list(tracker.step_done_counts)
-                        counts[step_idx - 1] += 1
+                    for pos, fut in enumerate(as_completed(fut_map), start=1):
+                        job = fut_map[fut]
+                        try:
+                            _, next_wav_s, dt, err_text = fut.result()
+                            if err_text:
+                                _mark_job_failed(job, err_text)
+                            else:
+                                log_fn(
+                                    f"  [第 {step_idx}/{total_steps} 步 {pos}/{len(step_jobs)}] {model_name} 完成：{job.stem}"
+                                )
+                                _mark_job_done(
+                                    job,
+                                    Path(next_wav_s) if next_wav_s else None,
+                                    dt,
+                                )
+                        except Exception as e:
+                            _mark_job_failed(job, f"{e}\n{traceback.format_exc()}")
+                _release_cuda()
+                log_fn(f"[第 {step_idx}/{total_steps} 步结束] 已释放 {model_name} 并行进程显存。")
+            else:
+                backend = ""
+                runner = None
+                try:
+                    backend, runner = _load_step_runner(
+                        model_name,
+                        device=device,
+                        is_half=is_half,
+                        agg=agg,
+                        roformer_batch_size=roformer_batch_size,
+                        log_fn=log_fn,
+                    )
+                    for pos, job in enumerate(step_jobs, start=1):
+                        st = time.time()
                         tracker.update(
-                            step_done_counts=counts,
-                            stage_done=counts[step_idx - 1],
-                            step_elapsed=dt,
-                            note=f"[第 {step_idx} 步 · {model_name}] {job.stem} ({dt:.1f}s)",
+                            stage_idx=step_idx,
+                            stage_name=f"第 {step_idx}/{total_steps} 步 · {model_name}",
+                            current_song=job.stem,
+                            stage_done=tracker.step_done_counts[step_idx - 1],
+                            stage_total=len(jobs),
                         )
-                        if step_idx == 1 and step_idx == total_steps:
-                            log_fn(
-                                f"    ✓ 已保存伴奏与主唱干声：{job.out_dry_vocal.name}（耗时 {dt:.1f}s）"
+                        log_fn(
+                            f"  [第 {step_idx}/{total_steps} 步 {pos}/{len(step_jobs)}] {model_name} 处理：{job.stem}"
+                        )
+                        try:
+                            assert job.current_wav is not None
+                            next_wav = _execute_single_job_in_step(
+                                backend=backend,
+                                runner=runner,
+                                model_name=model_name,
+                                step_idx=step_idx,
+                                total_steps=total_steps,
+                                step_slug=step_slug,
+                                work_id=job.work_id,
+                                stem=job.stem,
+                                in_wav_path=job.current_wav,
+                                prep_dir=prep_dir,
+                                pri_dir=pri_dir,
+                                sec_dir=sec_dir,
+                                tmp_root=tmp_root,
+                                inter_dir=inter_dir,
+                                out_instrumental=job.out_instrumental,
+                                out_dry_vocal=job.out_dry_vocal,
+                                fmt=fmt,
+                                need_secondary=need_secondary,
+                                keep_intermediate=keep_intermediate,
+                                agg=agg,
+                                log_fn=log_fn,
                             )
-                        elif step_idx == 1:
-                            log_fn(
-                                f"    ✓ 已保存伴奏：{job.out_instrumental.name}（耗时 {dt:.1f}s）"
-                            )
-                        elif step_idx == total_steps:
-                            log_fn(
-                                f"    ✓ 已保存主唱干声：{job.out_dry_vocal.name}（耗时 {dt:.1f}s）"
-                            )
-                        else:
-                            log_fn(f"    ✓ 第 {step_idx} 步完成（耗时 {dt:.1f}s）")
-                    except Exception as e:
-                        job.error = f"第 {step_idx} 步 {model_name} 失败：{e}"
-                        tracker.update(failed_songs=tracker.failed_songs + 1)
-                        log_fn(f"    ✗ 失败：{job.stem} -> {e}")
-                        traceback.print_exc()
-            finally:
-                _unload_step_runner(backend, runner)
-                log_fn(f"[第 {step_idx}/{total_steps} 步结束] 已释放 {model_name} 显存。")
+                            _mark_job_done(job, next_wav, time.time() - st)
+                        except Exception as e:
+                            _mark_job_failed(job, f"{e}\n{traceback.format_exc()}")
+                finally:
+                    _unload_step_runner(backend, runner)
+                    log_fn(f"[第 {step_idx}/{total_steps} 步结束] 已释放 {model_name} 显存。")
 
         succeeded = [j for j in active_jobs if not j.error]
         failed = [j for j in active_jobs if j.error]
@@ -1473,6 +1686,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--batch-size", type=int, default=0, help="Roformer batch_size（0 为按显存自动选择）"
     )
+    parser.add_argument(
+        "--workers", type=int, default=1, help="并行处理歌曲数量（默认 1；显存充足可设为 2~4）"
+    )
     return parser.parse_args()
 
 
@@ -1494,6 +1710,7 @@ def main() -> None:
         device=args.device,
         is_half=False if args.fp32 else None,
         roformer_batch_size=args.batch_size,
+        workers=args.workers,
         log_fn=lambda msg: print(msg, flush=True),
     )
     if summary["failed"] > 0 and summary["succeeded"] == 0:

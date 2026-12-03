@@ -565,6 +565,7 @@ def _run_batch_song_separation(
     agg: int,
     keep_intermediate: bool,
     skip_existing: bool,
+    workers: int = 1,
 ):
     py = _batch_python_bin()
 
@@ -598,6 +599,8 @@ def _run_batch_song_separation(
         export_format,
         "--agg",
         str(int(agg)),
+        "--workers",
+        str(max(1, int(workers or 1))),
         "--steps",
         *steps,
     ]
@@ -629,6 +632,7 @@ def _resume_batch_from_intermediate(
     export_format: str,
     agg: int,
     keep_intermediate: bool,
+    workers: int = 1,
 ):
     py = _batch_python_bin()
     try:
@@ -648,6 +652,8 @@ def _resume_batch_from_intermediate(
         export_format,
         "--agg",
         str(int(agg)),
+        "--workers",
+        str(max(1, int(workers or 1))),
         "--steps",
         *steps,
         "--resume-intermediate",
@@ -1250,6 +1256,13 @@ def build_portal() -> gr.Blocks:
                                 value=10,
                                 label="VR 类模型强度 agg（默认 10）",
                             )
+                        batch_workers = gr.Slider(
+                            minimum=1,
+                            maximum=8,
+                            step=1,
+                            value=1,
+                            label="并行处理数量（workers，默认 1 串行；显存充足如 L4/A100 可调至 2~4 提速）",
+                        )
                         with gr.Row():
                             batch_auto_dl = gr.Checkbox(
                                 label="缺失内置权重时自动下载",
@@ -1323,6 +1336,7 @@ def build_portal() -> gr.Blocks:
                         batch_agg,
                         batch_keep_inter,
                         batch_skip_existing,
+                        batch_workers,
                     ],
                     [batch_status_html, batch_log_box],
                 )
@@ -1341,6 +1355,7 @@ def build_portal() -> gr.Blocks:
                         batch_format,
                         batch_agg,
                         batch_keep_inter,
+                        batch_workers,
                     ],
                     [batch_status_html, batch_log_box],
                 )
