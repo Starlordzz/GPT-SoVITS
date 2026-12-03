@@ -6,6 +6,7 @@
 #   bash start.sh gsv           # 直接启动完整版 GPT-SoVITS（端口 9874）
 #   bash start.sh infer         # 直接启动 GPT-SoVITS 纯推理（端口 9872）
 #   bash start.sh applio        # 直接启动 Applio 歌声替换（端口 6969）
+#   bash start.sh cosyvoice     # 直接启动 CosyVoice3 0.5B（端口 7866）
 #   bash start.sh import <路径>  # 一键归位本地权重文件
 set -euo pipefail
 
@@ -26,6 +27,10 @@ applio | svc | sing)
     shift
     exec bash "$SCRIPT_DIR/go-applio-webui.sh" "$@"
     ;;
+cosyvoice | cosyvoice3)
+    shift
+    exec bash "$SCRIPT_DIR/go-cosyvoice-webui.sh" "$@"
+    ;;
 import | weights)
     shift
     exec bash "$SCRIPT_DIR/import-weights.sh" "$@"
@@ -45,6 +50,8 @@ Voice AI Studio 统一公共入口：
   bash start.sh gsv             直接启动完整版 GPT-SoVITS（预处理/训练/推理，9874）
   bash start.sh infer           直接启动 GPT-SoVITS 纯推理（9872）
   bash start.sh applio          直接启动 Applio 歌声替换（6969）
+  bash start.sh cosyvoice       直接启动 CosyVoice3 0.5B 本地推理（7866）
+  bash install-cosyvoice.sh     安装 CosyVoice3 独立环境与权重
   bash start.sh import <路径>   一键归位本地 .zip / .ckpt / .pth 权重
 EOF
     exit 0

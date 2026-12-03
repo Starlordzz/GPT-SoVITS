@@ -153,13 +153,30 @@ def _uvr_clear_queue(current_queue):
     return clear_staged_queue(current_queue)
 
 
-def run_three_step_batch(
+def _uvr_workflow_choices():
+    from tools.uvr5.batch_song_pipeline import list_workflow_model_choices
+
+    return list_workflow_model_choices()
+
+
+def _uvr_step_visibility(step_count):
+    n = max(1, min(5, int(step_count or 1)))
+    return tuple(gr.update(visible=(i <= n)) for i in range(1, 6))
+
+
+def run_workflow_batch(
     dir_input,
     staged_queue,
     file_inputs,
     output_dir,
-    remove_harmony,
-    dereverb,
+    step_count,
+    step1_model,
+    step2_model,
+    step3_model,
+    step4_model,
+    step5_model,
+    custom_workflow,
+    auto_download,
     format_out,
     agg_val,
     keep_inter,
@@ -179,6 +196,13 @@ def run_three_step_batch(
             if p and p not in files_list:
                 files_list.append(p)
 
+    if (custom_workflow or "").strip():
+        selected_steps = custom_workflow.strip()
+    else:
+        n = max(1, min(5, int(step_count or 1)))
+        all_slots = [step1_model, step2_model, step3_model, step4_model, step5_model]
+        selected_steps = [m for m in all_slots[:n] if (m or "").strip()]
+
     log_q: queue.Queue[str | None] = queue.Queue()
     logs: list[str] = []
 
@@ -188,8 +212,8 @@ def run_three_step_batch(
                 input_dir=dir_input or "",
                 files=files_list,
                 output_dir=output_dir or "private_audio/separated_songs",
-                remove_harmony=bool(remove_harmony),
-                dereverb=bool(dereverb),
+                steps=selected_steps,
+                auto_download=bool(auto_download),
                 export_format=format_out,
                 agg=int(agg_val),
                 keep_intermediate=bool(keep_inter),
@@ -213,6 +237,8 @@ def run_three_step_batch(
         yield "\n".join(logs[-120:])
 
 
+_wf_choices = _uvr_workflow_choices()
+
 with gr.Blocks(title="UVR5 WebUI", analytics_enabled=False) as app:
     gr.Markdown(
         value=i18n("本软件以MIT协议开源, 作者不对软件具备任何控制力, 使用软件者、传播软件导出的声音者自负全责.")
@@ -220,12 +246,11 @@ with gr.Blocks(title="UVR5 WebUI", analytics_enabled=False) as app:
         + i18n("如不认可该条款, 则不能使用或引用软件包内任何代码和文件. 详见根目录LICENSE.")
     )
     with gr.Tabs():
-        with gr.Tab("一键三步批量歌曲提取（BS-Roformer → HP5 → 去混响）"):
+        with gr.Tab("工作流批量人声提取（自定义步数与模型）"):
             gr.Markdown(
-                "### 批量歌曲一键三步流水线（每步模型整批只加载一次，自动释放显存）\n"
-                "1. **第一步（必选）**：`model_bs_roformer_ep_317_sdr_12.9755` → 分离总人声与伴奏（伴奏直接保存至 `<输出目录>/伴奏/` 供后期混音）\n"
-                "2. **第二步（可选）**：`HP5_only_main_vocal` → 去和声留主唱（单人清唱无和声时取消勾选以减少音质损耗）\n"
-                "3. **第三步（默认开启）**：`onnx_dereverb_By_FoxJoy` → 主唱去混响防电音，输出至 `<输出目录>/主唱干声/`"
+                "### 批量歌曲工作流模式（按步批处理，每步模型整批只加载一次，结束即释放显存）\n"
+                "- **第 1 步**的非人声轨自动保存至 `<输出目录>/伴奏/` 留作后期混音；**最后一步**主轨保存至 `<输出目录>/主唱干声/`。\n"
+                "- 默认 3 步：`model_bs_roformer_ep_317_sdr_12.9755` → `HP5_only_main_vocal` → `onnx_dereverb_By_FoxJoy`；可按需增减步数（1~5 步或填写自定义列表）并指定每一步模型。"
             )
             b_queue_state = gr.State([])
             with gr.Row():
@@ -259,25 +284,69 @@ with gr.Blocks(title="UVR5 WebUI", analytics_enabled=False) as app:
                         value="private_audio/separated_songs",
                     )
                 with gr.Column():
-                    b_remove_harmony = gr.Checkbox(
-                        label="第二步：去和声，只留主唱（HP5_only_main_vocal，无和声清唱可取消勾选）",
-                        value=True,
+                    b_step_count = gr.Slider(
+                        minimum=1,
+                        maximum=5,
+                        step=1,
+                        value=3,
+                        label="工作流步数（1 ~ 5 步）",
                     )
-                    b_dereverb = gr.Checkbox(
-                        label="第三步：去混响防电音（onnx_dereverb_By_FoxJoy）",
-                        value=True,
+                    b_step1 = gr.Dropdown(
+                        label="第 1 步模型（输出伴奏 + 进入下一步的人声）",
+                        choices=_wf_choices,
+                        value="model_bs_roformer_ep_317_sdr_12.9755",
+                        allow_custom_value=True,
+                        visible=True,
+                    )
+                    b_step2 = gr.Dropdown(
+                        label="第 2 步模型",
+                        choices=_wf_choices,
+                        value="HP5_only_main_vocal",
+                        allow_custom_value=True,
+                        visible=True,
+                    )
+                    b_step3 = gr.Dropdown(
+                        label="第 3 步模型",
+                        choices=_wf_choices,
+                        value="onnx_dereverb_By_FoxJoy",
+                        allow_custom_value=True,
+                        visible=True,
+                    )
+                    b_step4 = gr.Dropdown(
+                        label="第 4 步模型",
+                        choices=_wf_choices,
+                        value="VR-DeEchoAggressive",
+                        allow_custom_value=True,
+                        visible=False,
+                    )
+                    b_step5 = gr.Dropdown(
+                        label="第 5 步模型",
+                        choices=_wf_choices,
+                        value="VR-DeEchoDeReverb",
+                        allow_custom_value=True,
+                        visible=False,
+                    )
+                    b_custom_wf = gr.Textbox(
+                        label="或填写自定义工作流（逗号分隔，支持任意步数；留空则按上方步骤执行）",
+                        placeholder="例如：model_bs_roformer_ep_317_sdr_12.9755, HP5_only_main_vocal, onnx_dereverb_By_FoxJoy, VR-DeEchoAggressive",
                     )
                     b_format = gr.Radio(
                         label="导出文件格式",
                         choices=["wav", "flac", "mp3", "m4a"],
                         value="wav",
                     )
-                    b_agg = gr.Slider(minimum=0, maximum=20, step=1, value=10, label="HP5 去和声强度（默认 10）")
+                    b_agg = gr.Slider(minimum=0, maximum=20, step=1, value=10, label="VR 类模型强度 agg（默认 10）")
                     with gr.Row():
+                        b_auto_dl = gr.Checkbox(label="缺失内置模型时自动下载", value=True)
                         b_skip_exist = gr.Checkbox(label="跳过已处理歌曲", value=True)
                         b_keep_inter = gr.Checkbox(label="保留中间产物", value=False)
-                    b_btn_run = gr.Button("开始批量三步提取", variant="primary")
+                    b_btn_run = gr.Button("开始运行工作流", variant="primary")
             b_output_log = gr.Textbox(label="批处理进度与结果", lines=14, interactive=False)
+            b_step_count.change(
+                _uvr_step_visibility,
+                [b_step_count],
+                [b_step1, b_step2, b_step3, b_step4, b_step5],
+            )
             b_wav_inputs.upload(
                 _uvr_append_from_drop,
                 [b_wav_inputs, b_queue_state],
@@ -299,14 +368,20 @@ with gr.Blocks(title="UVR5 WebUI", analytics_enabled=False) as app:
                 [b_queue_state, b_queue_preview],
             )
             b_btn_run.click(
-                run_three_step_batch,
+                run_workflow_batch,
                 [
                     b_dir_input,
                     b_queue_state,
                     b_wav_inputs,
                     b_out_dir,
-                    b_remove_harmony,
-                    b_dereverb,
+                    b_step_count,
+                    b_step1,
+                    b_step2,
+                    b_step3,
+                    b_step4,
+                    b_step5,
+                    b_custom_wf,
+                    b_auto_dl,
                     b_format,
                     b_agg,
                     b_keep_inter,

@@ -15,11 +15,12 @@
 
 本仓库集成了 **完整 GPT-SoVITS（预处理 → 训练 → 推理）** 与 **Applio（RVC-v2 现代版歌声替换 / AI 翻唱）**，两套环境完全隔离互不冲突，且**所有私有音频与训练权重均受 Git 双重屏蔽，绝不上传 GitHub**。
 
-| 模块 | 功能覆盖 | 独立环境 | 默认端口 | 本地一键启动 | Colab 网页版 |
+| 模块 | 功能覆盖 | 独立环境 | 默认端口 | 本地一键启动 | Colab 统一总启动 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **GPT-SoVITS 完整主界面** | UVR5 人声分离 → 切分 → 降噪 → ASR 识别 → 打标 → 特征提取 → GPT/SoVITS 训练 → TTS 推理 + Applio 入口 | `GPTSoVITS`（Python 3.10） | `9874` | `bash go-webui.sh` / `go-webui.bat` | `Colab-WebUI.ipynb` |
-| **GPT-SoVITS 纯推理界面** | 直接加载本地 `.ckpt` + `.pth` 做中文 TTS 合成 | `GPTSoVITS`（Python 3.10） | `9872` | `bash go-infer-webui.sh` / `go-infer-webui.bat` | `Colab-Inference.ipynb` |
-| **Applio 歌声替换界面** | 干声预处理 → RMVPE/FCPE 音高提取 → 歌声模型训练 → 歌声替换推理 → 模型融合与音频分析 | `Applio`（Python 3.12） | `6969` | `bash go-applio-webui.sh` / `go-applio-webui.bat` | `Colab-Applio.ipynb` |
+| **Voice AI Studio 统一总控台** | 服务管理 + 工作流模式人声提取 + 人声/伴奏一键合轨 + 权重归位 | 统一入口 | `7860` | `bash start.sh` / `start.bat` | `Colab-Studio.ipynb` |
+| **GPT-SoVITS 完整主界面** | UVR5 人声分离 → 切分 → 降噪 → ASR 识别 → 打标 → 特征提取 → GPT/SoVITS 训练 → TTS 推理 | `GPTSoVITS`（Python 3.10） | `9874` | 总控台一键启停 | `Colab-Studio.ipynb` |
+| **GPT-SoVITS 纯推理界面** | 直接加载本地 `.ckpt` + `.pth` 做中文 TTS 合成 | `GPTSoVITS`（Python 3.10） | `9872` | 总控台一键启停 | `Colab-Studio.ipynb` |
+| **Applio 歌声替换界面** | 干声预处理 → RMVPE/FCPE 音高提取 → 歌声模型训练 → 歌声替换推理 → 模型融合与音频分析 | `Applio`（Python 3.12） | `6969` | 总控台一键启停 | `Colab-Studio.ipynb` |
 
 ---
 
@@ -66,13 +67,14 @@ bash applio/install_applio.sh --device CU128 --source HF-Mirror
    - **变调（Pitch）**：同性翻唱填 `0`；男唱女歌填 `-12`；女唱男歌填 `+12`。
    - 音高算法选 `rmvpe`，索引占比 `0.5 ~ 0.75`，点击「转换」导出新人声。
 4. **混音合轨**：
+   - 本地总控制台（`bash start.sh`）的「3. 人声与伴奏一键合轨」标签页，以及 Colab 统一总启动 [Colab-Studio.ipynb](../../Colab-Studio.ipynb) 均内置一键合轨。
+   - 本地终端也可运行以下命令：
    ```bash
    ffmpeg -i 新人声.wav -i 纯伴奏.wav -filter_complex amix=inputs=2:duration=longest:dropout_transition=0 翻唱成品.wav
    ```
 
 ---
 
-## 三、Google Colab 网页版一键入口
+## 三、Google Colab 网页版统一总启动入口
 
-- **GPT-SoVITS 全流程**：`https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-WebUI.ipynb`
-- **Applio 歌声替换全流程**：`https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-Applio.ipynb`
+- **Voice AI Studio 统一总启动（含工作流人声提取、GPT-SoVITS、Applio、一键合轨与 Drive 导入导出）**：`https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-Studio.ipynb`

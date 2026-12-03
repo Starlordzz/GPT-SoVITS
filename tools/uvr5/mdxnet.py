@@ -80,13 +80,29 @@ class Predictor:
         logger.info(ort.get_available_providers())
         self.args = args
         self.model_ = get_models(device=cpu, dim_f=args.dim_f, dim_t=args.dim_t, n_fft=args.n_fft)
+        available = ort.get_available_providers()
+        providers = ["CPUExecutionProvider"]
+        self.batch_size = None
+        if args.inference_device != "cpu":
+            if "DmlExecutionProvider" in available:
+                providers.insert(0, "DmlExecutionProvider")
+            if "CUDAExecutionProvider" in available:
+                cuda_options = {}
+                if torch.cuda.is_available():
+                    device = torch.device(args.inference_device or "cuda")
+                    cuda_options["device_id"] = device.index or 0
+                    if torch.cuda.get_device_properties(device).total_memory <= 8.5 * 1024**3:
+                        # Keep the convolution workspace and batch within laptop GPU memory.
+                        self.batch_size = 1
+                        cuda_options.update(
+                            cudnn_conv_algo_search="HEURISTIC",
+                            cudnn_conv_use_max_workspace="0",
+                            arena_extend_strategy="kSameAsRequested",
+                        )
+                providers.insert(0, ("CUDAExecutionProvider", cuda_options))
         self.model = ort.InferenceSession(
             os.path.join(args.onnx, self.model_.target_name + ".onnx"),
-            providers=[
-                "CUDAExecutionProvider",
-                "DmlExecutionProvider",
-                "CPUExecutionProvider",
-            ],
+            providers=providers,
         )
         logger.info("ONNX load done")
 
@@ -143,18 +159,18 @@ class Predictor:
                 waves = np.array(mix_p[:, i : i + model.chunk_size])
                 mix_waves.append(waves)
                 i += gen_size
-            mix_waves = torch.tensor(mix_waves, dtype=torch.float32).to(cpu)
+            mix_waves = torch.from_numpy(np.stack(mix_waves).astype(np.float32, copy=False))
             with torch.no_grad():
                 _ort = self.model
-                spek = model.stft(mix_waves)
-                if self.args.denoise:
-                    spec_pred = (
-                        -_ort.run(None, {"input": -spek.cpu().numpy()})[0] * 0.5
-                        + _ort.run(None, {"input": spek.cpu().numpy()})[0] * 0.5
-                    )
-                    tar_waves = model.istft(torch.tensor(spec_pred))
-                else:
-                    tar_waves = model.istft(torch.tensor(_ort.run(None, {"input": spek.cpu().numpy()})[0]))
+                wave_batches = []
+                for wave_batch in mix_waves.split(self.batch_size or len(mix_waves)):
+                    spectrum = model.stft(wave_batch).numpy()
+                    spec_pred = _ort.run(None, {"input": spectrum})[0]
+                    if self.args.denoise:
+                        neg_pred = _ort.run(None, {"input": -spectrum})[0]
+                        spec_pred = (spec_pred - neg_pred) * 0.5
+                    wave_batches.append(model.istft(torch.from_numpy(spec_pred)))
+                tar_waves = torch.cat(wave_batches)
                 tar_signal = tar_waves[:, :, trim:-trim].transpose(0, 1).reshape(2, -1).numpy()[:, :-pad]
 
                 start = 0 if mix == 0 else margin_size
@@ -208,7 +224,7 @@ class Predictor:
 
 
 class MDXNetDereverb:
-    def __init__(self, chunks):
+    def __init__(self, chunks, inference_device=None):
         self.onnx = "%s/uvr5_weights/onnx_dereverb_By_FoxJoy" % os.path.dirname(os.path.abspath(__file__))
         self.shifts = 10  # 'Predict with randomised equivariant stabilisation'
         self.mixing = "min_mag"  # ['default','min_mag','max_mag']
@@ -218,6 +234,7 @@ class MDXNetDereverb:
         self.dim_f = 3072
         self.n_fft = 6144
         self.denoise = True
+        self.inference_device = inference_device
         self.pred = Predictor(self)
         self.device = cpu
 

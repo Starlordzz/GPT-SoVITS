@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import atexit
 import collections
+import html
+import json
 import os
 import re
 import shutil
@@ -26,6 +28,7 @@ if os.environ.get("MPLBACKEND", "").startswith("module://"):
     os.environ["MPLBACKEND"] = "Agg"
 
 REPO_ROOT = Path(__file__).resolve().parent
+COSYVOICE_HOME = Path(os.environ.get("COSYVOICE_HOME") or Path.home() / ".local/share/voice-ai-studio/cosyvoice3")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -274,102 +277,150 @@ SERVICES = {
         REPO_ROOT / "applio",
         fallback_venv=REPO_ROOT / "applio" / ".venv",
     ),
+    "cosyvoice": ManagedService(
+        "cosyvoice", "CosyVoice3 0.5B", 7866, "CosyVoice", REPO_ROOT, fallback_venv=COSYVOICE_HOME / "venv"
+    ),
 }
 
 _BATCH_LOCK = threading.Lock()
 _BATCH_PROC: subprocess.Popen | None = None
+_BATCH_ROOT: Path | None = None
 _BATCH_STOPPED = False
-_BATCH_STATE = "idle"  # idle | running | done | stopped | error
-_BATCH_RC: int | None = None
-_BATCH_LOGS: collections.deque[str] = collections.deque(maxlen=300)
-_BATCH_PROGRESS_LINE = ""
+DEFAULT_BATCH_OUTPUT = "private_audio/separated_songs"
+_BATCH_SONG_LOG = re.compile(r"^\s*\[(?:第一步|第二步|第三步) \d+/\d+\] 正在")
+_BATCH_SEGMENTS = re.compile(r"^Processing:\s*\d+%\|.*?\|\s*(\d+/\d+)")
 
 
-def _batch_status_snapshot() -> tuple[str, str]:
-    with _BATCH_LOCK:
-        state = _BATCH_STATE
-        rc = _BATCH_RC
-        lines = list(_BATCH_LOGS)
-        prog = _BATCH_PROGRESS_LINE
-    if prog:
-        lines.append(prog)
-    log_text = "\n".join(lines) if lines else "暂无批处理日志。"
-    if state == "running":
-        badge = (
-            '<div class="studio-status"><span class="dot dot-warn"></span>'
-            '<strong>正在后台执行三步人声提取...</strong>（独立线程持续回收日志，刷新或关闭网页不会中断）</div>'
-        )
-    elif state == "done":
-        badge = '<div class="studio-status"><span class="dot dot-ok"></span><strong>批量处理完成</strong>（伴奏与主唱干声已分类保存，显存已释放）</div>'
-    elif state == "stopped":
-        badge = '<div class="studio-status"><span class="dot dot-idle"></span><strong>已手动停止批处理</strong>（显存已释放）</div>'
-    elif state == "error":
-        badge = f'<div class="studio-status studio-err"><span class="dot dot-err"></span><strong>批处理异常退出（exit={rc}）</strong>，请查看下方日志</div>'
-    else:
-        badge = '<div class="studio-status"><span class="dot dot-idle"></span><span>待命 · 可连续多次拖入单首歌曲自动累加进队列，建议先停止其他占显存服务</span></div>'
-    return badge, log_text
+def _batch_output_root(output_dir: str) -> Path:
+    from tools.uvr5.batch_song_pipeline import normalize_user_path
+
+    return (REPO_ROOT / (normalize_user_path(output_dir) or DEFAULT_BATCH_OUTPUT)).resolve()
 
 
-def _batch_reader_thread(proc: subprocess.Popen) -> None:
-    """独立后台线程持续消费子进程管道，彻底避免浏览器休眠或 SSE 断连导致的管道写满死锁。"""
-    global _BATCH_PROC, _BATCH_STATE, _BATCH_RC, _BATCH_PROGRESS_LINE
-    assert proc.stdout is not None
-    buf = ""
+def _read_batch_progress(root: Path) -> dict:
     try:
-        while True:
-            chunk = proc.stdout.read(512)
-            if not chunk:
-                break
-            buf += chunk
-            while "\n" in buf or "\r" in buf:
-                n_idx = buf.find("\n")
-                r_idx = buf.find("\r")
-                if r_idx != -1 and (n_idx == -1 or r_idx < n_idx):
-                    part = buf[:r_idx].strip()
-                    buf = buf[r_idx + 1 :]
-                    if part:
-                        with _BATCH_LOCK:
-                            _BATCH_PROGRESS_LINE = part
-                else:
-                    part = buf[:n_idx].strip()
-                    buf = buf[n_idx + 1 :]
-                    if part:
-                        with _BATCH_LOCK:
-                            _BATCH_PROGRESS_LINE = ""
-                            _BATCH_LOGS.append(part)
-        if buf.strip():
-            with _BATCH_LOCK:
-                _BATCH_PROGRESS_LINE = ""
-                _BATCH_LOGS.append(buf.strip())
-    finally:
-        rc = proc.wait()
-        with _BATCH_LOCK:
-            _BATCH_PROGRESS_LINE = ""
-            _BATCH_RC = rc
-            if _BATCH_STOPPED:
-                _BATCH_STATE = "stopped"
-                _BATCH_LOGS.append("[已停止] 用户手动终止了本次批处理。")
-            elif rc == 0:
-                _BATCH_STATE = "done"
-            else:
-                _BATCH_STATE = "error"
-            if _BATCH_PROC is proc:
-                _BATCH_PROC = None
+        data = json.loads((root / "_batch_progress.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def _stop_batch_proc() -> str:
-    global _BATCH_PROC, _BATCH_STOPPED, _BATCH_STATE
+def _batch_active_pid(progress: dict) -> int | None:
+    if progress.get("status") != "running":
+        return None
+    try:
+        pid = int(progress["pid"])
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE or abs(proc.create_time() - float(progress["started_at"])) >= 300:
+            return None
+        script_path = REPO_ROOT / "tools/uvr5/batch_song_pipeline.py"
+        for arg in proc.cmdline()[1:]:
+            if Path(arg).name == script_path.name and (Path(proc.cwd()) / arg).resolve() == script_path:
+                return pid
+    except (KeyError, TypeError, ValueError, psutil.Error):
+        pass
+    return None
+
+
+def _batch_status_snapshot(output_dir: str) -> tuple[str, str]:
+    root = _batch_output_root(output_dir)
+    progress = _read_batch_progress(root)
     with _BATCH_LOCK:
-        proc = _BATCH_PROC
-        if proc is None or proc.poll() is not None:
-            _BATCH_PROC = None
-            return "当前没有正在运行的批量歌曲分离任务。"
-        _BATCH_STOPPED = True
-        pid = proc.pid
-        _kill_proc_tree(pid)
-        _BATCH_PROC = None
-        _BATCH_STATE = "stopped"
-        return f"已强制停止批量歌曲分离任务（PID {pid}），显存已释放。"
+        proc = _BATCH_PROC if _BATCH_ROOT == root else None
+        rc = proc.poll() if proc else None
+        stopped = _BATCH_STOPPED if proc else False
+
+    active_pid = _batch_active_pid(progress)
+    state = progress.get("status", "idle")
+    if stopped:
+        state = "stopped"
+    elif proc and (not active_pid or active_pid != proc.pid) and rc is None:
+        progress = {}
+        state = "starting"
+    elif rc not in (None, 0) and state != "partial":
+        state = "error"
+    elif state == "running" and not active_pid:
+        state = "interrupted"
+
+    lines = progress.get("recent", [])
+    segment = ""
+    try:
+        with (root / "_batch_run.log").open("rb") as log:
+            if os.fstat(log.fileno()).st_mtime >= progress.get("started_at", 0):
+                log.seek(max(0, log.seek(0, os.SEEK_END) - 32768))
+                log_lines = log.read().decode("utf-8", errors="replace").splitlines()
+                lines = [line for line in log_lines if "%|" not in line][-24:]
+                if state == "running":
+                    for line in reversed(log_lines):
+                        if _BATCH_SONG_LOG.match(line):
+                            break
+                        if "%|" in line:
+                            lines.append(line)
+                            match = _BATCH_SEGMENTS.match(line)
+                            if match:
+                                segment = f"分段 {match[1]}"
+                            break
+    except OSError:
+        pass
+
+    labels = {
+        "idle": ("idle", "待命"),
+        "starting": ("warn", "正在启动分离进程"),
+        "running": ("warn", f"处理中 · PID {active_pid}"),
+        "done": ("ok", "批量处理完成"),
+        "partial": ("warn", "处理结束，部分歌曲失败"),
+        "stopped": ("idle", "已手动停止"),
+        "interrupted": ("err", "进程已中断，可从中间产物续跑"),
+        "error": ("err", "批处理失败，详情见日志"),
+    }
+    dot, label = labels.get(state, labels["idle"])
+    badge = f'<div class="studio-status"><span class="dot dot-{dot}"></span><strong>{label}</strong></div>'
+    if progress:
+        total = int(progress.get("total_songs", 0))
+        pct = float(progress.get("overall_pct", 0))
+        phase = html.escape(str(progress.get("stage_name", "")))
+        song = html.escape(str(progress.get("current_song", "")))
+        device = html.escape(str(progress.get("device", "")))
+        failed = int(progress.get("failed_songs", 0))
+        steps = progress.get("steps") or []
+        step_counts = progress.get("step_done_counts") or []
+        if steps and len(step_counts) == len(steps):
+            counts = [
+                f"第{idx}步 {html.escape(str(name))} {int(done)}/{total}"
+                for idx, (name, done) in enumerate(zip(steps, step_counts), start=1)
+            ]
+            counts.append(f"失败 {failed} 首")
+        else:
+            counts = [
+                f'总人声与伴奏 {int(progress.get("s1_done", 0))}/{total}',
+                f'去和声 {int(progress.get("s2_done", 0))}/{total}' if progress.get("remove_harmony") else "去和声已跳过",
+                f'{"去混响" if progress.get("dereverb") else "导出干声"} {int(progress.get("s3_done", 0))}/{total}',
+                f"失败 {failed} 首",
+            ]
+        updated = time.strftime("%H:%M:%S", time.localtime(progress.get("updated_at", 0)))
+        detail = " · ".join(part for part in (phase, song, segment, device, f"更新于 {updated}") if part)
+        badge += (
+            f'<div class="studio-batch-progress"><div>{detail}</div>'
+            f'<progress value="{pct}" max="100" aria-label="批量分离总进度"></progress>'
+            f'<div>{pct:.1f}% · {" ｜ ".join(counts)}</div></div>'
+        )
+
+    return badge, "\n".join(lines) or "暂无批处理日志。"
+
+
+def _stop_batch_proc(output_dir: str) -> tuple[str, str]:
+    global _BATCH_STOPPED
+    root = _batch_output_root(output_dir)
+    with _BATCH_LOCK:
+        proc = _BATCH_PROC if _BATCH_ROOT == root else None
+        pid = proc.pid if proc and proc.poll() is None else _batch_active_pid(_read_batch_progress(root))
+        if pid:
+            _kill_proc_tree(pid)
+            if proc and proc.pid == pid:
+                _BATCH_STOPPED = True
+    badge, _ = _batch_status_snapshot(output_dir)
+    msg = f"已停止分离进程（PID {pid}）。" if pid else "当前输出目录没有正在运行的分离任务。"
+    return badge, msg
 
 
 def _package_batch_outputs(output_dir: str) -> tuple[str | None, str]:
@@ -426,20 +477,9 @@ def _batch_clear_queue(current_queue):
     return clear_staged_queue(current_queue)
 
 
-def _launch_batch_subprocess(cmd: list[str], py: str):
-    global _BATCH_PROC, _BATCH_STOPPED, _BATCH_STATE, _BATCH_RC, _BATCH_PROGRESS_LINE
-    with _BATCH_LOCK:
-        if _BATCH_PROC is not None and _BATCH_PROC.poll() is None:
-            badge, log_txt = _batch_status_snapshot()
-            yield badge, log_txt
-            return
-        _BATCH_STOPPED = False
-        _BATCH_STATE = "running"
-        _BATCH_RC = None
-        _BATCH_PROGRESS_LINE = ""
-        _BATCH_LOGS.clear()
-        _BATCH_LOGS.append("正在启动批量歌曲三步流水线（BS-Roformer -> HP5 -> FoxJoy 去混响）...")
-
+def _launch_batch_subprocess(cmd: list[str], py: str, output_dir: str) -> tuple[str, str]:
+    global _BATCH_PROC, _BATCH_ROOT, _BATCH_STOPPED
+    root = _batch_output_root(output_dir)
     env = os.environ.copy()
     py_dir = str(Path(py).parent)
     env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
@@ -451,29 +491,61 @@ def _launch_batch_subprocess(cmd: list[str], py: str):
     env["PYTHONUNBUFFERED"] = "1"
     env["TQDM_MININTERVAL"] = "2.0"
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(REPO_ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    with _BATCH_LOCK:
-        _BATCH_PROC = proc
-
-    t = threading.Thread(target=_batch_reader_thread, args=(proc,), daemon=True)
-    t.start()
-
-    while True:
-        yield _batch_status_snapshot()
+    try:
         with _BATCH_LOCK:
-            still_running = _BATCH_STATE == "running"
-        if not still_running:
-            break
-        time.sleep(1.0)
-    yield _batch_status_snapshot()
+            if _BATCH_PROC is not None and _BATCH_PROC.poll() is None and _BATCH_ROOT != root:
+                return '<div class="studio-status">另一个输出目录的任务仍在运行。</div>', str(_BATCH_ROOT)
+            if not (_BATCH_PROC and _BATCH_PROC.poll() is None) and not _batch_active_pid(_read_batch_progress(root)):
+                root.mkdir(parents=True, exist_ok=True)
+                with (root / "_batch_run.log").open("w", encoding="utf-8") as log:
+                    _BATCH_PROC = subprocess.Popen(
+                        cmd,
+                        cwd=str(REPO_ROOT),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=os.name != "nt",
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                    )
+                _BATCH_ROOT = root
+                _BATCH_STOPPED = False
+    except OSError as exc:
+        return '<div class="studio-status studio-err">分离进程启动失败</div>', str(exc)
+    return _batch_status_snapshot(output_dir)
+
+
+def _batch_python_bin() -> str:
+    return SERVICES["gsv_full"].python_bin() or sys.executable
+
+
+def _workflow_model_choices() -> list[str]:
+    from tools.uvr5.batch_song_pipeline import list_workflow_model_choices
+
+    return list_workflow_model_choices()
+
+
+def _workflow_step_visibility(step_count: int):
+    n = max(1, min(5, int(step_count or 1)))
+    return tuple(gr.update(visible=(i <= n)) for i in range(1, 6))
+
+
+def _collect_workflow_steps(
+    step_count: int,
+    step1_model: str,
+    step2_model: str,
+    step3_model: str,
+    step4_model: str,
+    step5_model: str,
+    custom_workflow: str,
+) -> list[str]:
+    from tools.uvr5.batch_song_pipeline import resolve_workflow_steps
+
+    if (custom_workflow or "").strip():
+        return resolve_workflow_steps(steps=custom_workflow.strip())
+    n = max(1, min(5, int(step_count or 1)))
+    slots = [step1_model, step2_model, step3_model, step4_model, step5_model]
+    return resolve_workflow_steps(steps=slots[:n])
 
 
 def _run_batch_song_separation(
@@ -481,17 +553,20 @@ def _run_batch_song_separation(
     pending_drop,
     input_dir: str,
     output_dir: str,
-    remove_harmony: bool,
-    dereverb: bool,
+    step_count: int,
+    step1_model: str,
+    step2_model: str,
+    step3_model: str,
+    step4_model: str,
+    step5_model: str,
+    custom_workflow: str,
+    auto_download: bool,
     export_format: str,
     agg: int,
     keep_intermediate: bool,
     skip_existing: bool,
 ):
-    py = SERVICES["gsv_full"].python_bin()
-    if not py:
-        yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>未检测到 GPTSoVITS 环境</span></div>', "未检测到 GPTSoVITS Conda 环境，无法运行 UVR5 批量分离。"
-        return
+    py = _batch_python_bin()
 
     file_list: list[str] = []
     for source in (staged_queue, pending_drop):
@@ -504,8 +579,14 @@ def _run_batch_song_separation(
                 file_list.append(str(p))
 
     if not file_list and not (input_dir or "").strip():
-        yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>请先拖入歌曲或填写歌曲文件夹路径</span></div>', "请先多次拖入单首/多首歌曲加入待处理队列，或填写待处理歌曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs）。"
-        return
+        return '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>请先拖入歌曲或填写歌曲文件夹路径</span></div>', "请先多次拖入单首/多首歌曲加入待处理队列，或填写待处理歌曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs 或 Colab Drive 路径）。"
+
+    try:
+        steps = _collect_workflow_steps(
+            step_count, step1_model, step2_model, step3_model, step4_model, step5_model, custom_workflow
+        )
+    except ValueError as exc:
+        return '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>工作流配置无效</span></div>', str(exc)
 
     cmd = [
         py,
@@ -517,36 +598,46 @@ def _run_batch_song_separation(
         export_format,
         "--agg",
         str(int(agg)),
+        "--steps",
+        *steps,
     ]
+    if auto_download:
+        cmd.append("--auto-download")
     if (input_dir or "").strip():
         cmd.extend(["--input-dir", input_dir.strip()])
     if file_list:
         cmd.append("--files")
         cmd.extend(file_list)
-    if not remove_harmony:
-        cmd.append("--no-harmony")
-    if not dereverb:
-        cmd.append("--no-dereverb")
     if keep_intermediate:
         cmd.append("--keep-intermediate")
     if not skip_existing:
         cmd.append("--overwrite")
 
-    yield from _launch_batch_subprocess(cmd, py)
+    return _launch_batch_subprocess(cmd, py, output_dir)
 
 
 def _resume_batch_from_intermediate(
     output_dir: str,
-    remove_harmony: bool,
-    dereverb: bool,
+    step_count: int,
+    step1_model: str,
+    step2_model: str,
+    step3_model: str,
+    step4_model: str,
+    step5_model: str,
+    custom_workflow: str,
+    auto_download: bool,
     export_format: str,
     agg: int,
     keep_intermediate: bool,
 ):
-    py = SERVICES["gsv_full"].python_bin()
-    if not py:
-        yield '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>未检测到 GPTSoVITS 环境</span></div>', "未检测到 GPTSoVITS Conda 环境。"
-        return
+    py = _batch_python_bin()
+    try:
+        steps = _collect_workflow_steps(
+            step_count, step1_model, step2_model, step3_model, step4_model, step5_model, custom_workflow
+        )
+    except ValueError as exc:
+        return '<div class="studio-status studio-err"><span class="dot dot-err"></span><span>工作流配置无效</span></div>', str(exc)
+
     cmd = [
         py,
         "-u",
@@ -557,19 +648,60 @@ def _resume_batch_from_intermediate(
         export_format,
         "--agg",
         str(int(agg)),
+        "--steps",
+        *steps,
         "--resume-intermediate",
     ]
-    if not remove_harmony:
-        cmd.append("--no-harmony")
-    if not dereverb:
-        cmd.append("--no-dereverb")
+    if auto_download:
+        cmd.append("--auto-download")
     if keep_intermediate:
         cmd.append("--keep-intermediate")
-    yield from _launch_batch_subprocess(cmd, py)
+    return _launch_batch_subprocess(cmd, py, output_dir)
+
+
+def _mix_audio_tracks_ui(
+    vocal_file,
+    vocal_path_text: str,
+    acc_file,
+    acc_path_text: str,
+    output_wav_text: str,
+    vocal_weight: float,
+    acc_weight: float,
+) -> tuple[str, str | None]:
+    from tools.uvr5.batch_song_pipeline import mix_vocal_and_accompaniment
+
+    v_src = (vocal_path_text or "").strip() or (
+        vocal_file if isinstance(vocal_file, str) else getattr(vocal_file, "name", "")
+    )
+    a_src = (acc_path_text or "").strip() or (
+        acc_file if isinstance(acc_file, str) else getattr(acc_file, "name", "")
+    )
+    if not v_src or not a_src:
+        return "请分别上传或填写「人声」和「伴奏」文件路径。", None
+
+    out_text = (output_wav_text or "").strip()
+    if not out_text:
+        out_dir = REPO_ROOT / "private_audio" / "mixed_outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_text = str(out_dir / f"mixed_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+    elif not Path(out_text).is_absolute():
+        out_text = str((REPO_ROOT / out_text).resolve())
+
+    try:
+        out_path = mix_vocal_and_accompaniment(
+            vocal_path=v_src,
+            accompaniment_path=a_src,
+            output_wav=out_text,
+            vocal_weight=float(vocal_weight),
+            accompaniment_weight=float(acc_weight),
+        )
+        size_mb = out_path.stat().st_size / (1024 * 1024)
+        return f"合轨完成：{out_path}（{size_mb:.1f} MB）", str(out_path)
+    except Exception as exc:
+        return f"合轨失败：{exc}", None
 
 
 def _cleanup_all() -> None:
-    _stop_batch_proc()
     for svc in SERVICES.values():
         if svc.is_running():
             svc.stop()
@@ -680,6 +812,25 @@ def _import_weights_from_ui(files, target_target: str, applio_model_name: str) -
                 dst = target_folder / src.name
                 shutil.copy2(src, dst)
                 saved.append(str(dst.relative_to(REPO_ROOT)))
+        elif target_target == "UVR5 自定义模型权重":
+            uvr_dir = REPO_ROOT / "tools" / "uvr5" / "uvr5_weights"
+            uvr_dir.mkdir(parents=True, exist_ok=True)
+            if ext == ".zip":
+                with zipfile.ZipFile(src, "r") as zf:
+                    for m in zf.infolist():
+                        if m.is_dir() or "__MACOSX" in m.filename:
+                            continue
+                        mp = Path(m.filename.replace("\\", "/"))
+                        if mp.suffix.lower() not in {".ckpt", ".pth", ".yaml", ".onnx"}:
+                            continue
+                        dst = uvr_dir / mp.name
+                        with zf.open(m, "r") as rf, open(dst, "wb") as wf:
+                            shutil.copyfileobj(rf, wf)
+                        saved.append(str(dst.relative_to(REPO_ROOT)))
+            elif ext in {".ckpt", ".pth", ".yaml", ".onnx"}:
+                dst = uvr_dir / src.name
+                shutil.copy2(src, dst)
+                saved.append(str(dst.relative_to(REPO_ROOT)))
         else:
             # GPT-SoVITS 归位
             if ext == ".zip":
@@ -728,6 +879,7 @@ STUDIO_CSS = """
   --studio-text: #eef1f6;
   --studio-muted: #98a2b3;
   --studio-accent: #2563eb;
+  --studio-space-2: 8px;
   --studio-radius-sm: 6px;
   --studio-radius-md: 10px;
 }
@@ -755,6 +907,13 @@ STUDIO_CSS = """
   gap: 8px;
   font-size: 13px;
   margin: 8px 0;
+}
+.studio-batch-progress { margin-block: var(--studio-space-2); }
+.studio-batch-progress progress {
+  display: block;
+  width: 100%;
+  accent-color: var(--studio-accent);
+  margin-block: var(--studio-space-2);
 }
 .dot {
   width: 8px;
@@ -824,10 +983,11 @@ def build_portal() -> gr.Blocks:
         gpt_n, sovits_n, applio_n, audio_n = _scan_local_assets()
         gsv_ok = "就绪" if SERVICES["gsv_full"].python_bin() else "未安装"
         app_ok = "就绪" if SERVICES["applio"].python_bin() else "未安装"
+        cosy_ok = "就绪" if SERVICES["cosyvoice"].python_bin() else "未安装"
         ip_hint = f" ｜ WSL IP: `{wsl_ip}`" if wsl_ip else ""
         return (
             f"**硬件**：`{gpu}`{ip_hint}\n\n"
-            f"**环境**：`GPTSoVITS (Py3.10)` {gsv_ok} ｜ `Applio (Py3.12)` {app_ok}  \n"
+            f"**环境**：`GPTSoVITS (Py3.10)` {gsv_ok} ｜ `Applio (Py3.12)` {app_ok} ｜ `CosyVoice3` {cosy_ok}  \n"
             f"**本地资产**：GPT 权重 `{gpt_n}` ｜ SoVITS 权重 `{sovits_n}` ｜ Applio 歌手模型 `{applio_n}` ｜ 私有音频 `{audio_n}`"
         )
 
@@ -837,9 +997,11 @@ def build_portal() -> gr.Blocks:
             SERVICES["gsv_full"].status_html(wsl_ip),
             SERVICES["gsv_infer"].status_html(wsl_ip),
             SERVICES["applio"].status_html(wsl_ip),
+            SERVICES["cosyvoice"].status_html(""),
             SERVICES["gsv_full"].tail_logs(25),
             SERVICES["gsv_infer"].tail_logs(25),
             SERVICES["applio"].tail_logs(25),
+            SERVICES["cosyvoice"].tail_logs(25),
         )
 
     def start_gsv_full(use_share: bool):
@@ -906,6 +1068,20 @@ def build_portal() -> gr.Blocks:
         msg = svc.stop()
         return msg, svc.status_html(wsl_ip), svc.tail_logs()
 
+    def start_cosyvoice():
+        svc = SERVICES["cosyvoice"]
+        py = svc.python_bin()
+        if not py or not (COSYVOICE_HOME / "model" / "cosyvoice3.yaml").is_file():
+            yield "请先运行 bash install-cosyvoice.sh。", svc.status_html(""), svc.tail_logs()
+            return
+        cmd = ["bash", "go-cosyvoice-webui.sh", "--port", str(svc.port)]
+        msg = svc.start(cmd, {"COSYVOICE_PYTHON": py})
+        yield from _wait_until_ready(svc, False, "", msg, timeout=90)
+
+    def stop_cosyvoice():
+        svc = SERVICES["cosyvoice"]
+        return svc.stop(), svc.status_html(""), svc.tail_logs()
+
     def stop_all_services():
         msgs = [svc.stop() for svc in SERVICES.values()]
         return (
@@ -914,16 +1090,20 @@ def build_portal() -> gr.Blocks:
             SERVICES["gsv_full"].status_html(wsl_ip),
             SERVICES["gsv_infer"].status_html(wsl_ip),
             SERVICES["applio"].status_html(wsl_ip),
+            SERVICES["cosyvoice"].status_html(""),
         )
 
-    with gr.Blocks(title="Voice AI Studio — GPT-SoVITS & Applio 统一入口", css=STUDIO_CSS) as demo:
-        gr.Markdown("# Voice AI Studio（GPT-SoVITS + Applio 统一公共入口）")
+    is_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or os.path.isdir("/content"))
+    wf_choices = _workflow_model_choices()
+
+    with gr.Blocks(title="Voice AI Studio", css=STUDIO_CSS) as demo:
+        gr.Markdown("# Voice AI Studio")
         overview_md = gr.Markdown(value=render_overview, elem_classes=["studio-kpi"])
 
         with gr.Row():
             share_toggle = gr.Checkbox(
-                label="为启动的服务开启 Gradio 公网链接（穿透 TUN / 远程访问）",
-                value=False,
+                label="为启动的服务开启 Gradio 公网链接（穿透 TUN / Colab 远程访问）",
+                value=is_colab,
             )
             btn_refresh = gr.Button("刷新状态与日志", variant="primary")
             btn_stop_all = gr.Button("停止全部服务（释放显存）", variant="stop")
@@ -955,24 +1135,29 @@ def build_portal() -> gr.Blocks:
                             btn_start_applio = gr.Button("启动 Applio", variant="primary")
                             btn_stop_applio = gr.Button("停止")
 
+                    with gr.Column(elem_classes=["studio-card"]):
+                        gr.Markdown("### CosyVoice3 0.5B\n用参考音频和逐字稿在本机合成语音")
+                        cosyvoice_status = gr.HTML(value=lambda: SERVICES["cosyvoice"].status_html(""))
+                        with gr.Row():
+                            btn_start_cosyvoice = gr.Button("启动 CosyVoice3", variant="primary")
+                            btn_stop_cosyvoice = gr.Button("停止")
+
                 with gr.Accordion("服务运行日志（启动后点「刷新状态与日志」查看最新链接）", open=False):
                     with gr.Row():
                         gsv_full_log = gr.Textbox(label="GPT-SoVITS 全流程日志", lines=10, interactive=False)
                         gsv_infer_log = gr.Textbox(label="GPT-SoVITS 纯推理日志", lines=10, interactive=False)
                         applio_log = gr.Textbox(label="Applio 日志", lines=10, interactive=False)
+                        cosyvoice_log = gr.Textbox(label="CosyVoice3 日志", lines=10, interactive=False)
 
-            with gr.Tab("2. 批量歌曲人声分离"):
+            with gr.Tab("2. 批量人声提取（工作流模式）"):
                 gr.Markdown(
-                    "### 批量歌曲一键三步提取干声与伴奏\n"
-                    "按阶段批量运行（每个模型整批只加载一次，完成后独立子进程退出、100% 释放显存）：\n"
-                    "1. **第一步（必选）**：`model_bs_roformer_ep_317_sdr_12.9755` → 分离出 **总人声** 与 **伴奏**（伴奏直接存入 `<输出目录>/伴奏/` 留着后期混音）\n"
-                    "2. **第二步（可选）**：`HP5_only_main_vocal` → 对总人声去和声，只留主唱（原曲为单人清唱、无背景和声时取消勾选，减少音质损耗）\n"
-                    "3. **第三步（默认开启）**：`onnx_dereverb_By_FoxJoy` → 对主唱去混响防电音，输出最终干声到 `<输出目录>/主唱干声/`"
+                    "### 批量歌曲工作流人声提取（可自由选择步数与每步模型）\n"
+                    "按阶段批量运行（每步模型整批只加载一次，完成后独立子进程退出、100% 释放显存）：\n"
+                    "- **第 1 步**的非人声轨自动保存至 `<输出目录>/伴奏/` 供后期混音；**最后一步**主轨输出至 `<输出目录>/主唱干声/`。\n"
+                    "- 默认 3 步：`model_bs_roformer_ep_317_sdr_12.9755` → `HP5_only_main_vocal` → `onnx_dereverb_By_FoxJoy`；支持 1~5 步滑块或逗号分隔自定义工作流。"
                 )
                 batch_queue_state = gr.State([])
-                batch_status_html = gr.HTML(
-                    value='<div class="studio-status"><span class="dot dot-idle"></span><span>待命 · 可连续多次拖入单首歌曲自动累加进队列，建议先停止其他占显存服务</span></div>'
-                )
+                batch_status_html = gr.HTML()
                 with gr.Row():
                     with gr.Column(scale=1):
                         batch_files = gr.File(
@@ -996,21 +1181,61 @@ def build_portal() -> gr.Blocks:
                             interactive=False,
                         )
                         batch_input_dir = gr.Textbox(
-                            label="或填写原曲文件夹路径（支持直接粘贴 Windows 路径如 D:\\Songs，可与上方队列合并处理）",
-                            placeholder="例如：private_audio/songs 或 D:\\Music\\todo_songs",
+                            label="或填写原曲文件夹路径（支持 Windows 路径如 D:\\Songs 或 Colab Drive 路径）",
+                            placeholder="例如：private_audio/songs 或 /content/drive/MyDrive/歌曲",
                         )
                         batch_output_dir = gr.Textbox(
                             label="输出根目录（自动建 伴奏/ 与 主唱干声/ 子目录）",
-                            value="private_audio/separated_songs",
+                            value="/content/drive/MyDrive/UVR5 批量分离/batch-01/results"
+                            if os.path.isdir("/content/drive/MyDrive")
+                            else "private_audio/separated_songs",
                         )
                     with gr.Column(scale=1):
-                        batch_remove_harmony = gr.Checkbox(
-                            label="第二步：去和声，只留主唱（HP5_only_main_vocal，单人清唱无和声时请取消勾选）",
-                            value=True,
+                        batch_step_count = gr.Slider(
+                            minimum=1,
+                            maximum=5,
+                            step=1,
+                            value=3,
+                            label="工作流步数（1 ~ 5 步）",
                         )
-                        batch_dereverb = gr.Checkbox(
-                            label="第三步：去混响防电音（onnx_dereverb_By_FoxJoy，推荐开启）",
-                            value=True,
+                        batch_step1 = gr.Dropdown(
+                            label="第 1 步模型（分离伴奏 + 进入下一步的人声）",
+                            choices=wf_choices,
+                            value="model_bs_roformer_ep_317_sdr_12.9755",
+                            allow_custom_value=True,
+                            visible=True,
+                        )
+                        batch_step2 = gr.Dropdown(
+                            label="第 2 步模型",
+                            choices=wf_choices,
+                            value="HP5_only_main_vocal",
+                            allow_custom_value=True,
+                            visible=True,
+                        )
+                        batch_step3 = gr.Dropdown(
+                            label="第 3 步模型",
+                            choices=wf_choices,
+                            value="onnx_dereverb_By_FoxJoy",
+                            allow_custom_value=True,
+                            visible=True,
+                        )
+                        batch_step4 = gr.Dropdown(
+                            label="第 4 步模型",
+                            choices=wf_choices,
+                            value="VR-DeEchoAggressive",
+                            allow_custom_value=True,
+                            visible=False,
+                        )
+                        batch_step5 = gr.Dropdown(
+                            label="第 5 步模型",
+                            choices=wf_choices,
+                            value="VR-DeEchoDeReverb",
+                            allow_custom_value=True,
+                            visible=False,
+                        )
+                        batch_custom_wf = gr.Textbox(
+                            label="或自定义工作流（逗号分隔，支持任意步数；留空按上方步骤执行）",
+                            placeholder="例如：model_bs_roformer_ep_317_sdr_12.9755, HP5_only_main_vocal, onnx_dereverb_By_FoxJoy, VR-DeEchoAggressive",
                         )
                         with gr.Row():
                             batch_format = gr.Radio(
@@ -1023,20 +1248,24 @@ def build_portal() -> gr.Blocks:
                                 maximum=20,
                                 step=1,
                                 value=10,
-                                label="HP5 去和声强度（默认 10）",
+                                label="VR 类模型强度 agg（默认 10）",
                             )
                         with gr.Row():
+                            batch_auto_dl = gr.Checkbox(
+                                label="缺失内置权重时自动下载",
+                                value=True,
+                            )
                             batch_skip_existing = gr.Checkbox(
                                 label="跳过已处理歌曲（断点续传）",
                                 value=True,
                             )
                             batch_keep_inter = gr.Checkbox(
-                                label="保留中间产物（总人声 / 和声 / 混响）",
+                                label="保留中间产物",
                                 value=False,
                             )
                         with gr.Row():
-                            btn_batch_start = gr.Button("开始批量处理", variant="primary")
-                            btn_batch_resume = gr.Button("从第一步中间产物续跑")
+                            btn_batch_start = gr.Button("开始运行工作流", variant="primary")
+                            btn_batch_resume = gr.Button("从第 1 步中间产物续跑")
                             btn_batch_refresh = gr.Button("刷新批处理进度")
                             btn_batch_stop = gr.Button("停止当前批处理", variant="stop")
 
@@ -1050,6 +1279,11 @@ def build_portal() -> gr.Blocks:
                     batch_zip_msg = gr.Textbox(label="打包状态", interactive=False, lines=1)
                 batch_zip_file = gr.File(label="打包结果下载", interactive=False)
 
+                batch_step_count.change(
+                    _workflow_step_visibility,
+                    [batch_step_count],
+                    [batch_step1, batch_step2, batch_step3, batch_step4, batch_step5],
+                )
                 batch_files.upload(
                     _batch_append_from_drop,
                     [batch_files, batch_queue_state],
@@ -1077,8 +1311,14 @@ def build_portal() -> gr.Blocks:
                         batch_files,
                         batch_input_dir,
                         batch_output_dir,
-                        batch_remove_harmony,
-                        batch_dereverb,
+                        batch_step_count,
+                        batch_step1,
+                        batch_step2,
+                        batch_step3,
+                        batch_step4,
+                        batch_step5,
+                        batch_custom_wf,
+                        batch_auto_dl,
                         batch_format,
                         batch_agg,
                         batch_keep_inter,
@@ -1090,45 +1330,95 @@ def build_portal() -> gr.Blocks:
                     _resume_batch_from_intermediate,
                     [
                         batch_output_dir,
-                        batch_remove_harmony,
-                        batch_dereverb,
+                        batch_step_count,
+                        batch_step1,
+                        batch_step2,
+                        batch_step3,
+                        batch_step4,
+                        batch_step5,
+                        batch_custom_wf,
+                        batch_auto_dl,
                         batch_format,
                         batch_agg,
                         batch_keep_inter,
                     ],
                     [batch_status_html, batch_log_box],
                 )
+                batch_outputs = [batch_status_html, batch_log_box]
+                demo.load(_batch_status_snapshot, [batch_output_dir], batch_outputs, queue=False, show_progress="hidden")
+                gr.Timer(2).tick(
+                    _batch_status_snapshot, [batch_output_dir], batch_outputs, queue=False, show_progress="hidden"
+                )
                 btn_batch_refresh.click(
-                    _batch_status_snapshot,
-                    [],
-                    [batch_status_html, batch_log_box],
+                    _batch_status_snapshot, [batch_output_dir], batch_outputs, queue=False, show_progress="hidden"
                 )
-                btn_batch_stop.click(
-                    lambda: (
-                        '<div class="studio-status"><span class="dot dot-idle"></span><span>已请求停止批处理</span></div>',
-                        _stop_batch_proc(),
-                    ),
-                    [],
-                    [batch_status_html, batch_zip_msg],
-                )
+                btn_batch_stop.click(_stop_batch_proc, [batch_output_dir], [batch_status_html, batch_zip_msg])
                 btn_batch_zip.click(
                     _package_batch_outputs,
                     [batch_output_dir],
                     [batch_zip_file, batch_zip_msg],
                 )
 
-            with gr.Tab("3. 本地权重归位与目录"):
+            with gr.Tab("3. 人声与伴奏一键合轨"):
                 gr.Markdown(
-                    "上传或拖入你的 `.zip` / `.ckpt` / `.pth` / `.index` 权重，自动放入正确目录（所有权重与音频均受 `.gitignore` 屏蔽，绝不上传 GitHub）。\n\n"
-                    "- GPT-SoVITS 权重目录：`GPT_weights_v2Pro/`、`SoVITS_weights_v2Pro/`（也自动识别 Colab 产出的 `*_Auto_*`）\n"
+                    "### 人声与伴奏一键合轨\n"
+                    "将换声后的人声和同一首歌的伴奏对齐混成立体声 WAV。可直接上传文件，或填写本地 / Google Drive 路径（路径优先于上传文件）。"
+                )
+                with gr.Row():
+                    with gr.Column():
+                        mix_vocal_file = gr.File(label="上传人声音频（可选）", type="filepath")
+                        mix_vocal_path = gr.Textbox(
+                            label="或填写人声路径（支持本地 / Google Drive 路径）",
+                            placeholder="例如：/content/drive/MyDrive/翻唱/新人声.wav",
+                        )
+                    with gr.Column():
+                        mix_acc_file = gr.File(label="上传伴奏音频（可选）", type="filepath")
+                        mix_acc_path = gr.Textbox(
+                            label="或填写伴奏路径（支持本地 / Google Drive 路径）",
+                            placeholder="例如：/content/drive/MyDrive/翻唱/纯伴奏.wav",
+                        )
+                with gr.Row():
+                    mix_vocal_weight = gr.Number(label="人声权重", value=1.0)
+                    mix_acc_weight = gr.Number(label="伴奏权重（降低可让人声更突出）", value=1.0)
+                    mix_output_path = gr.Textbox(
+                        label="输出 WAV 路径（留空自动保存到 private_audio/mixed_outputs/）",
+                        placeholder="例如：/content/drive/MyDrive/翻唱/翻唱成品.wav",
+                    )
+                btn_mix_run = gr.Button("开始合轨生成 WAV", variant="primary")
+                mix_status = gr.Textbox(label="合轨结果", interactive=False, lines=2)
+                mix_preview = gr.Audio(label="成品试听与下载", type="filepath")
+                btn_mix_run.click(
+                    _mix_audio_tracks_ui,
+                    [
+                        mix_vocal_file,
+                        mix_vocal_path,
+                        mix_acc_file,
+                        mix_acc_path,
+                        mix_output_path,
+                        mix_vocal_weight,
+                        mix_acc_weight,
+                    ],
+                    [mix_status, mix_preview],
+                )
+
+            with gr.Tab("4. 本地权重归位与目录"):
+                gr.Markdown(
+                    "上传或拖入 `.zip` / `.ckpt` / `.pth` / `.index` / `.yaml` / `.onnx` 权重，自动放入正确目录（所有权重与音频均受 `.gitignore` 屏蔽，绝不上传 GitHub）。\n\n"
+                    "- GPT-SoVITS 权重目录：`GPT_weights_v2Pro/`、`SoVITS_weights_v2Pro/`\n"
                     "- Applio 歌手模型目录：`applio/logs/<模型名>/`\n"
-                    "- Applio 自定义预训练底模目录：`applio/rvc/models/pretraineds/custom/`（默认使用 `G-f048k-TITAN-Medium.pth` 与 `D-f048k-TITAN-Medium.pth`）\n"
+                    "- Applio 自定义预训练底模目录：`applio/rvc/models/pretraineds/custom/`\n"
+                    "- UVR5 自定义模型权重目录：`tools/uvr5/uvr5_weights/`\n"
                     "- 私有音频目录：`private_audio/`"
                 )
                 with gr.Row():
                     target_radio = gr.Radio(
                         label="权重归属模块",
-                        choices=["GPT-SoVITS 权重", "Applio 歌声模型", "Applio 预训练底模 (G/D)"],
+                        choices=[
+                            "GPT-SoVITS 权重",
+                            "Applio 歌声模型",
+                            "Applio 预训练底模 (G/D)",
+                            "UVR5 自定义模型权重",
+                        ],
                         value="GPT-SoVITS 权重",
                     )
                     applio_name_input = gr.Textbox(
@@ -1136,7 +1426,7 @@ def build_portal() -> gr.Blocks:
                         placeholder="例如：my_singer",
                     )
                 upload_weights = gr.File(
-                    label="选择本地权重文件（支持多选 .ckpt / .pth / .index 或 Colab 下载的 .zip）",
+                    label="选择本地权重文件（支持多选 .ckpt / .pth / .index / .yaml / .onnx 或 .zip）",
                     file_count="multiple",
                     type="filepath",
                 )
@@ -1149,15 +1439,12 @@ def build_portal() -> gr.Blocks:
                     [import_result],
                 )
 
-            with gr.Tab("4. Google Colab 云端入口"):
+            with gr.Tab("5. Google Colab 总启动入口"):
                 gr.Markdown(
-                    "### Google Colab 网页版一键启动（T4 / L4 / A100，免 Google Drive，音频不进 GitHub）\n\n"
-                    "- **GPT-SoVITS 全流程（预处理 + 训练 + 网格微调 + 推理）**：  \n"
-                    "  [打开 Colab-WebUI.ipynb](https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-WebUI.ipynb)\n"
-                    "- **GPT-SoVITS 纯推理**：  \n"
-                    "  [打开 Colab-Inference.ipynb](https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-Inference.ipynb)\n"
-                    "- **Applio 歌声替换 / AI 翻唱**：  \n"
-                    "  [打开 Colab-Applio.ipynb](https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-Applio.ipynb)\n\n"
+                    "### Google Colab 唯一总启动入口（T4 / L4 / A100 · 支持 Google Drive）\n\n"
+                    "所有云端功能统一整合在一份 Notebook 中（按需安装、启动统一总控制台、人声提取工作流、GPT-SoVITS 训练/推理、Applio 歌声替换、一键合轨与权重导出）：\n\n"
+                    "- **Voice AI Studio Colab 总启动**：  \n"
+                    "  [打开 Colab-Studio.ipynb](https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-Studio.ipynb)\n\n"
                     "### 本地详细文档\n"
                     "- `docs/cn/Applio歌声替换与全流程使用指南.md`\n"
                     "- `docs/cn/本地权重推理教程.md`\n"
@@ -1174,16 +1461,21 @@ def build_portal() -> gr.Blocks:
 
         btn_start_applio.click(start_applio, [share_toggle], [notice_box, applio_status, applio_log])
         btn_stop_applio.click(stop_applio, [], [notice_box, applio_status, applio_log])
+        btn_start_cosyvoice.click(start_cosyvoice, [], [notice_box, cosyvoice_status, cosyvoice_log])
+        btn_stop_cosyvoice.click(stop_cosyvoice, [], [notice_box, cosyvoice_status, cosyvoice_log])
 
         btn_refresh.click(
             refresh_all,
             [],
-            [overview_md, gsv_full_status, gsv_infer_status, applio_status, gsv_full_log, gsv_infer_log, applio_log],
+            [
+                overview_md, gsv_full_status, gsv_infer_status, applio_status, cosyvoice_status,
+                gsv_full_log, gsv_infer_log, applio_log, cosyvoice_log,
+            ],
         )
         btn_stop_all.click(
             stop_all_services,
             [],
-            [notice_box, overview_md, gsv_full_status, gsv_infer_status, applio_status],
+            [notice_box, overview_md, gsv_full_status, gsv_infer_status, applio_status, cosyvoice_status],
         )
 
     return demo
@@ -1198,12 +1490,16 @@ def main() -> None:
 
     wsl_ip = _get_wsl_ip()
     print("=" * 60, flush=True)
-    print("Voice AI Studio — GPT-SoVITS & Applio 统一公共入口", flush=True)
+    print("Voice AI Studio — GPT-SoVITS / Applio / CosyVoice3", flush=True)
     print(f"  本机访问地址:         http://localhost:{args.port}", flush=True)
     if wsl_ip:
         print(f"  Windows 宿主机直连地址: http://{wsl_ip}:{args.port}", flush=True)
     print("  提示: 如需绕过本地 TUN 代理，可加 --share 或在页面内勾选公网链接。", flush=True)
     print("=" * 60, flush=True)
+
+    allowed_paths = [p for p in os.environ.get("GRADIO_ALLOWED_PATHS", "").split(os.pathsep) if p]
+    if not allowed_paths and os.path.isdir("/content"):
+        allowed_paths = ["/content"]
 
     demo = build_portal()
     demo.queue().launch(
@@ -1211,6 +1507,7 @@ def main() -> None:
         server_port=args.port,
         share=args.share,
         inbrowser=False,
+        allowed_paths=allowed_paths or None,
     )
 
 

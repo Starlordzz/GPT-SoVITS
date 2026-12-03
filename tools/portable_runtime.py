@@ -18,9 +18,10 @@ SITE_PACKAGES = RUNTIME_DIR / "Lib" / "site-packages"
 
 
 def _resolve_media_binary(name: str) -> Path | str:
-    bundled = RUNTIME_DIR / (f"{name}.exe" if os.name == "nt" else name)
-    if bundled.is_file():
-        return bundled
+    exe_name = f"{name}.exe" if os.name == "nt" else name
+    for candidate in (RUNTIME_DIR / exe_name, Path(sys.executable).resolve().parent / exe_name):
+        if candidate.is_file():
+            return candidate
     return shutil.which(name) or name
 
 
