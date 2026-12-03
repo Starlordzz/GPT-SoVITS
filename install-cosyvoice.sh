@@ -34,11 +34,11 @@ cosy_python="$cosy_root/venv/bin/python"
 "$cosy_python" -m pip install "setuptools<81" wheel
 "$cosy_python" -m pip install --timeout 60 --no-build-isolation openai-whisper==20250625
 "$cosy_python" -m pip install --timeout 60 \
-    conformer==0.3.2 diffusers==0.31.0 einops gdown==5.1.0 gradio==5.4.0 "huggingface_hub>=0.34,<1" \
+    conformer==0.3.2 diffusers==0.31.0 einops gdown==5.1.0 gradio==5.49.1 "huggingface_hub>=0.34,<1" \
     hydra-core==1.3.2 HyperPyYAML==1.2.3 inflect==7.3.1 librosa==0.10.2 \
     lightning==2.2.4 matplotlib==3.7.5 modelscope==1.20.0 numpy==1.26.4 \
     omegaconf==2.3.0 onnxruntime==1.20.1 pyarrow==18.1.0 \
-    pyworld==0.3.4 soundfile==0.12.1 transformers==4.51.3 wetext==0.0.4 wget==3.2 x-transformers==2.11.24
+    pyworld==0.3.4 soundfile==0.12.1 transformers==4.51.3 wetext==0.0.9 wget==3.2 x-transformers==2.11.24
 
 "$cosy_python" - "$cosy_root/model" <<'PY'
 import sys
