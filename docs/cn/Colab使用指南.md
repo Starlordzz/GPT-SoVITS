@@ -1,6 +1,6 @@
 # GPT-SoVITS Google Colab 网页版中文使用指南（T4 / L4 / A100）
 
-直接从本 GitHub 仓库在 Google Colab 网页版打开即可使用，全流程简体中文界面，**不使用 Google Drive，私有音频绝不上传到 GitHub**。
+Google Colab 网页版支持从 Google Drive 导入音频或模型，也支持本地上传。训练权重可打包保存到 Drive 或下载到电脑。
 
 - **一键打开全流程中文 WebUI（训练 + 推理）**：  
   `https://colab.research.google.com/github/Starlordzz/GPT-SoVITS/blob/main/Colab-WebUI.ipynb`
@@ -15,7 +15,7 @@
 2. **修复 `install.sh` 在 Colab 非交互终端中断**（`install.sh`）：保护 `tput cuu1 && tput el` 不在无 TTY 环境下触发 `set -eE` 退出，修正 `echo -e"${INFO}` 笔误。
 3. **移除强杀内核的 `condacolab` + `Anaconda3`**（`Colab-WebUI.ipynb`、`Colab-Inference.ipynb`）：改用 `/opt/miniforge` 安装轻量级 `Miniforge3`，不重启 Colab 内核，也不受 Anaconda 商业源 ToS 阻断。
 4. **全链路 WebUI 默认简体中文（`zh_CN`）**：改造 `tools/i18n/i18n.py`、`webui.py`、`GPT_SoVITS/inference_webui.py`、`GPT_SoVITS/inference_webui_fast.py`、`tools/uvr5/webui.py`、`tools/subfix_webui.py`，主界面与所有子界面在英文系统的 Colab 上均默认中文，同时修复 `is_share` 大小写解析并放行 `/content` 目录读取。
-5. **纯本地文件流 + 私有音频防误传**：
+5. **本地上传与私有音频管理**：
    - `.gitignore` 与 `.git/info/exclude` 双重屏蔽 `*.wav`、`*.mp3`、`*.flac`、`*.m4a`、`*.ogg`、`*.aac`、`*.opus`、`*.wma` 及 `private_audio/`、`datasets/`。
    - 新增 `tools/colab_local_bridge.py`：提供带一次性随机密码保护的中文直传面板，支持大音频 `.zip` 上传、本地已有 `.ckpt`/`.pth` 上传以及训练完成后打包下载权重回本地硬盘。
 
@@ -31,11 +31,12 @@
 1. **Cell 1**：检查分配到的 GPU 型号（T4 / L4 / A100）与推荐 `batch_size`。
 2. **Cell 2**：直接点击运行，自动准备本仓库代码、安装 Miniforge3 + Python 3.10 环境 + PyTorch + 依赖 + 预训练底模（默认 `CU126`、`DOWNLOAD_UVR5 = True`，首次约 4~8 分钟，无需手动拉取其他代码）。
 
-### 步骤 3：上传本地私有音频（不经 GitHub、不用 Google Drive）
+### 步骤 3：准备音频
 > 仅做 Zero-Shot 纯推理可跳过本步，直接到步骤 4（Cell 5）在网页内上传参考音频。
 
 - **方式 3A（Colab 原生上传，最简单）**：运行 **Cell 3A**，点击「选择文件」多选本地音频或上传打包好的 `.zip`（自动解压到 `/content/private_audio`）。也可以直接打开 Colab 左侧栏「📁 文件」，把音频拖进 `/content/private_audio`。
 - **方式 3B（超大音频包 / 本地已有 `.ckpt` `.pth` 权重）**：运行 **Cell 3B**，打开打印的公网链接并用一次性随机账号密码登录，传完后点击停止 Cell 3B。
+- **方式 3C（Google Drive）**：在 `DRIVE_AUDIO_DIR` 填写音频文件夹的完整路径，例如 `/content/drive/MyDrive/训练音频`。运行单元并按 Colab 提示授权，音频会复制到 `/content/private_audio`，子目录也会保留。
 
 ### 步骤 4：启动中文 WebUI（Cell 4 或 Cell 5）
 - **全流程训练 + 推理**：运行 **Cell 4**，点击输出的 `Running on public URL: https://xxxxxxxxxxxx.gradio.live` 打开全中文主界面。
@@ -51,10 +52,11 @@
 | **L4** | 24 GB | `8 ~ 12` | `2 ~ 4` | 默认 `is_half=True` |
 | **A100** | 40 GB / 80 GB | `16 ~ 32` | `4 ~ 8` | 默认 `is_half=True` |
 
-### 步骤 6：训练完成后下载模型回本地电脑（Cell 6）
-> Colab 实例关闭后 `/content` 会自动清空，断开前务必下载权重。
+### 步骤 6：导出训练模型（Cell 6）
+> 训练输出保存在当前运行时。断开前将权重保存到 Drive 或下载到电脑。
 
-- 停止 Cell 4，运行 **Cell 6A** 一键打包 `GPT_weights*` 与 `SoVITS_weights*` 并弹出浏览器下载；若权重体积较大导致浏览器原生下载中断，运行 **Cell 6B** 通过带一次性密码的下载面板稳定下载回本地电脑。
+- 停止 Cell 4 后运行 **Cell 6A**，将 `GPT_weights*` 与 `SoVITS_weights*` 打包为 ZIP。勾选 `SAVE_TO_DRIVE` 会将 ZIP 保存到 `我的云端硬盘/GPT-SoVITS/模型导出`，默认通过浏览器下载。
+- 大文件可用 **Cell 6B** 的带密码下载面板。
 
 ### 步骤 7（进阶）：自动化网格参数微调与一键清理（Cell 7 / Cell 8）
 - **Cell 7（自动化网格微调 + 自动打包）**：先在 WebUI 完成数据预处理并至少启动过一次 SoVITS 与 GPT 训练（生成 `TEMP/tmp_s2.json` 和 `TEMP/tmp_s1.yaml`）后停止 WebUI，修改 Cell 7 中的 `param_grid` 即可自动遍历多组 `batch_size` / `epochs`；每轮前仅清理 `logs_s1*` / `logs_s2*` 断点目录（完整保留预处理特征），跑完自动打包全部权重下载。
@@ -62,7 +64,15 @@
 
 ---
 
-## 3. 常见问题
+## 3. 其他 Colab 入口
+
+- **纯推理**　运行 2B，填写 `DRIVE_WEIGHTS_DIR` 并选择权重对应的模型版本，可从 Drive 导入 `.ckpt` 和 `.pth`。参考音频在推理页面上传。[Colab-Inference.ipynb](../../Colab-Inference.ipynb)
+- **Applio**　运行 3B 从 Drive 导入干声，训练结束后可在 Cell 5 勾选 `SAVE_TO_DRIVE`，将 `.pth` 和 `.index` 打包保存到 `我的云端硬盘/Applio/模型导出`。[Colab-Applio.ipynb](../../Colab-Applio.ipynb)
+- **批量分离**　在配置单元填写 `DRIVE_INPUT_DIR` 可直接读取 Drive 中的音频或 ZIP，留空则从浏览器上传。结果默认写入 `我的云端硬盘/UVR5 批量分离/<JOB_NAME>/results`。[Colab-Batch-Audio.ipynb](../../Colab-Batch-Audio.ipynb)
+
+WebUI、纯推理和 Applio 的传输单元会在操作完成后卸载它们当次挂载的 Drive。批量分离在处理和打包期间保持 Drive 挂载。
+
+## 4. 常见问题
 
 1. **为什么打开后还是英文？**
    - 确认运行的是 Cell 4 / Cell 5（已注入 `language=zh_CN` 和参数 `zh_CN`），且 `REPO_URL` 指向 `https://github.com/Starlordzz/GPT-SoVITS.git`。
