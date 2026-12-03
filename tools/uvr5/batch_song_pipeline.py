@@ -1203,10 +1203,22 @@ def run_batch_pipeline(
             f"缺少 UVR5 模型文件：{', '.join(missing)}（目录：{WEIGHT_ROOT}）"
         )
 
-    # 临时工作目录放在输出根目录下的隐藏文件夹（磁盘空间），不占用 /tmp tmpfs 内存盘
-    work_tmp_base = out_root / ".batch_tmp"
+    # 临时工作目录与文件锁：若输出目录在 Google Drive FUSE (/content/drive) 下，
+    # 必须放到本地 SSD (/content/.batch_work) 以避免 flock 挂死和 Drive 临时文件 I/O 卡顿；
+    # 本地磁盘则直接放输出根目录下的隐藏文件夹，不占用 /tmp tmpfs 内存盘。
+    import hashlib as _hashlib
+
+    if str(out_root).startswith("/content/drive"):
+        _key = _hashlib.md5(str(out_root).encode("utf-8")).hexdigest()[:12]
+        _local_base = Path("/content/.batch_work") / _key
+        work_tmp_base = _local_base / "tmp"
+        lock_file = _local_base / "batch.lock"
+    else:
+        work_tmp_base = out_root / ".batch_tmp"
+        lock_file = out_root / ".batch.lock"
     work_tmp_base.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(out_root / ".batch.lock"), timeout=0), tempfile.TemporaryDirectory(
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(lock_file), timeout=0), tempfile.TemporaryDirectory(
         prefix="run_", dir=work_tmp_base
     ) as tmp_str:
         tmp_root = Path(tmp_str)
